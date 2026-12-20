@@ -1,0 +1,1237 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <dwmapi.h>
+#include <tlhelp32.h>
+#include <wchar.h>
+#include <string.h>
+#include <stdlib.h>
+
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "gdi32.lib")
+
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef SM_CXPADDEDBORDER
+#define SM_CXPADDEDBORDER 92
+#endif
+#ifndef LOAD_LIBRARY_AS_IMAGE_RESOURCE
+#define LOAD_LIBRARY_AS_IMAGE_RESOURCE 0x00000020
+#endif
+#ifndef LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE
+#define LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE 0x00000040
+#endif
+#ifndef GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+#define GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT 0x00000002
+#endif
+#ifndef GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+#define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 0x00000004
+#endif
+
+static const HMONITOR HMON_VIRTUAL_COL1 = (HMONITOR)(ULONG_PTR)0x7FFE5353;
+static const HMONITOR HMON_VIRTUAL_COL2 = (HMONITOR)(ULONG_PTR)0x7FFE5354;
+static const UINT_PTR kSubclassId       = 0x53534D04;
+
+static LONG MinL(LONG a, LONG b) { return (a < b) ? a : b; }
+static LONG MaxL(LONG a, LONG b) { return (a > b) ? a : b; }
+
+struct SplitConfig {
+    bool enabled;
+    int  gridColumns;      // 0 = Auto (1x2 / 1x3), 2 = 1x2, 3 = 1x3
+    int  minSurroundWidth; // default 3000
+    bool splitMaximize;
+    bool splitFullscreen;
+    bool zeroSpillBorders;
+    int  spanModifier;     // 0 = None, 1 = Shift, 2 = Ctrl, 3 = Alt
+};
+
+static SplitConfig g_cfg = { true, 0, 3000, true, true, true, 1 };
+static wchar_t     g_iniPath[MAX_PATH]     = { 0 };
+static wchar_t     g_exeBaseName[MAX_PATH] = { 0 };
+static bool        g_userExcluded          = false;
+
+typedef BOOL     (WINAPI *PFN_EnumDisplayMonitors)(HDC, LPCRECT, MONITORENUMPROC, LPARAM);
+typedef BOOL     (WINAPI *PFN_GetMonitorInfoW)(HMONITOR, LPMONITORINFO);
+typedef BOOL     (WINAPI *PFN_GetMonitorInfoA)(HMONITOR, LPMONITORINFO);
+typedef HMONITOR (WINAPI *PFN_MonitorFromWindow)(HWND, DWORD);
+typedef HMONITOR (WINAPI *PFN_MonitorFromRect)(LPCRECT, DWORD);
+typedef HMONITOR (WINAPI *PFN_MonitorFromPoint)(POINT, DWORD);
+typedef int      (WINAPI *PFN_GetSystemMetrics)(int);
+typedef HRESULT  (WINAPI *PFN_GetDpiForMonitor)(HMONITOR, int, UINT*, UINT*);
+typedef FARPROC  (WINAPI *PFN_GetProcAddress)(HMODULE, LPCSTR);
+typedef HMODULE  (WINAPI *PFN_LoadLibraryW)(LPCWSTR);
+typedef HMODULE  (WINAPI *PFN_LoadLibraryA)(LPCSTR);
+typedef HMODULE  (WINAPI *PFN_LoadLibraryExW)(LPCWSTR, HANDLE, DWORD);
+typedef HMODULE  (WINAPI *PFN_LoadLibraryExA)(LPCSTR, HANDLE, DWORD);
+typedef UINT     (WINAPI *PFN_GetDpiForWindow)(HWND);
+typedef int      (WINAPI *PFN_GetSystemMetricsForDpi)(int, UINT);
+
+typedef LRESULT  (CALLBACK *SUBCLASSPROC_T)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
+typedef BOOL     (WINAPI *PFN_SetWindowSubclass)(HWND, SUBCLASSPROC_T, UINT_PTR, DWORD_PTR);
+typedef BOOL     (WINAPI *PFN_RemoveWindowSubclass)(HWND, SUBCLASSPROC_T, UINT_PTR);
+typedef LRESULT  (WINAPI *PFN_DefSubclassProc)(HWND, UINT, WPARAM, LPARAM);
+
+static PFN_EnumDisplayMonitors    Real_EnumDisplayMonitors    = NULL;
+static PFN_GetMonitorInfoW        Real_GetMonitorInfoW        = NULL;
+static PFN_GetMonitorInfoA        Real_GetMonitorInfoA        = NULL;
+static PFN_MonitorFromWindow      Real_MonitorFromWindow      = NULL;
+static PFN_MonitorFromRect        Real_MonitorFromRect        = NULL;
+static PFN_MonitorFromPoint       Real_MonitorFromPoint       = NULL;
+static PFN_GetSystemMetrics       Real_GetSystemMetrics       = NULL;
+static PFN_GetDpiForMonitor       Real_GetDpiForMonitor       = NULL;
+static PFN_GetProcAddress         Real_GetProcAddress         = NULL;
+static PFN_LoadLibraryW           Real_LoadLibraryW           = NULL;
+static PFN_LoadLibraryA           Real_LoadLibraryA           = NULL;
+static PFN_LoadLibraryExW         Real_LoadLibraryExW         = NULL;
+static PFN_LoadLibraryExA         Real_LoadLibraryExA         = NULL;
+static PFN_GetDpiForWindow        fnGetDpiForWindow           = NULL;
+static PFN_GetSystemMetricsForDpi fnGetSystemMetricsForDpi    = NULL;
+
+static PFN_SetWindowSubclass      fnSetWindowSubclass         = NULL;
+static PFN_RemoveWindowSubclass   fnRemoveWindowSubclass      = NULL;
+static PFN_DefSubclassProc        fnDefSubclassProc           = NULL;
+
+static HMODULE          g_hSelf            = NULL;
+static bool             g_skipProcess      = false;
+static bool             g_isExplorer       = false;
+static INIT_ONCE        g_initOnce         = INIT_ONCE_STATIC_INIT;
+static HMONITOR         g_realSurroundMon  = NULL;
+static volatile LONG    g_shuttingDown     = 0;
+static volatile LONG    g_lastReloadTick   = 0;
+static UINT             g_msgAttach        = 0;
+static UINT             g_msgDetach        = 0;
+static UINT             g_msgReload        = 0;
+
+static CRITICAL_SECTION g_lock;
+static bool             g_lockReady        = false;
+static HMODULE          g_patchedMods[256];
+static int              g_patchedModCount  = 0;
+static HWND             g_subHwnds[512];
+static int              g_subHwndCount     = 0;
+
+static bool MatchExcludedList(const wchar_t* list, const wchar_t* exeName) {
+    if (!list || !list[0] || !exeName || !exeName[0]) return false;
+    const wchar_t* p = list;
+    while (*p) {
+        while (*p == L' ' || *p == L'\t' || *p == L',' || *p == L';') ++p;
+        if (!*p) break;
+        const wchar_t* start = p;
+        while (*p && *p != L',' && *p != L';') ++p;
+        const wchar_t* end = p;
+        while (end > start && (end[-1] == L' ' || end[-1] == L'\t')) --end;
+        size_t len = (size_t)(end - start);
+        if (len > 0 && len < MAX_PATH) {
+            wchar_t tok[MAX_PATH];
+            memcpy(tok, start, len * sizeof(wchar_t));
+            tok[len] = L'\0';
+            if (_wcsicmp(tok, exeName) == 0) return true;
+        }
+    }
+    return false;
+}
+
+static void LoadConfig() {
+    if (!g_iniPath[0] && g_hSelf) {
+        wchar_t path[MAX_PATH];
+        if (GetModuleFileNameW(g_hSelf, path, MAX_PATH) > 0) {
+            wchar_t* slash = wcsrchr(path, L'\\');
+            if (slash) {
+                *(slash + 1) = L'\0';
+                wcscpy_s(g_iniPath, path);
+                wcscat_s(g_iniPath, L"config.ini");
+            }
+        }
+    }
+    if (!g_iniPath[0]) return;
+
+    g_cfg.enabled          = GetPrivateProfileIntW(L"General", L"Enabled", 1, g_iniPath) != 0;
+    g_cfg.gridColumns      = GetPrivateProfileIntW(L"General", L"GridColumns", 0, g_iniPath);
+    g_cfg.minSurroundWidth = GetPrivateProfileIntW(L"General", L"MinSurroundWidth", 3000, g_iniPath);
+    if (g_cfg.minSurroundWidth < 1600) g_cfg.minSurroundWidth = 1600;
+    g_cfg.splitMaximize    = GetPrivateProfileIntW(L"General", L"SplitMaximize", 1, g_iniPath) != 0;
+    g_cfg.splitFullscreen  = GetPrivateProfileIntW(L"General", L"SplitFullscreen", 1, g_iniPath) != 0;
+    g_cfg.zeroSpillBorders = GetPrivateProfileIntW(L"General", L"ZeroSpillBorders", 1, g_iniPath) != 0;
+    g_cfg.spanModifier     = GetPrivateProfileIntW(L"General", L"SpanModifier", 1, g_iniPath);
+
+    wchar_t excl[1024];
+    excl[0] = L'\0';
+    GetPrivateProfileStringW(L"General", L"ExcludedProcesses", L"", excl, 1024, g_iniPath);
+    g_userExcluded = MatchExcludedList(excl, g_exeBaseName);
+}
+
+static bool IsSpanModifierPressed() {
+    switch (g_cfg.spanModifier) {
+        case 1: return (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        case 2: return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        case 3: return (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+        default: return false;
+    }
+}
+
+static int GetSurroundColumns(const MONITORINFOEXW& mi) {
+    int w = mi.rcMonitor.right - mi.rcMonitor.left;
+    int h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    if (w < g_cfg.minSurroundWidth || h <= 0 || w < h * 2) return 1;
+    if (g_cfg.gridColumns == 2 || g_cfg.gridColumns == 3) return g_cfg.gridColumns;
+    return (w * 2 >= h * 9) ? 3 : 2;
+}
+
+static bool IsSurroundMonitorInfo(const MONITORINFOEXW& mi) {
+    return GetSurroundColumns(mi) > 1;
+}
+
+static HMONITOR VirtualHandleForCol(HMONITOR realMon, int col) {
+    if (col == 1) return HMON_VIRTUAL_COL1;
+    if (col == 2) return HMON_VIRTUAL_COL2;
+    return realMon;
+}
+
+static bool IsVirtualColHandle(HMONITOR hMon, int& outCol) {
+    if (hMon == HMON_VIRTUAL_COL1) { outCol = 1; return true; }
+    if (hMon == HMON_VIRTUAL_COL2) { outCol = 2; return true; }
+    return false;
+}
+
+static BOOL CALLBACK FindSurroundEnumProc(HMONITOR hMon, HDC, LPRECT, LPARAM lParam) {
+    if (!Real_GetMonitorInfoW) return TRUE;
+    MONITORINFOEXW mi;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (Real_GetMonitorInfoW(hMon, &mi) && IsSurroundMonitorInfo(mi)) {
+        *(HMONITOR*)lParam = hMon;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static HMONITOR ResolveRealSurroundMonitor() {
+    if (!Real_GetMonitorInfoW) return NULL;
+    HMONITOR cached = g_realSurroundMon;
+    if (cached) {
+        MONITORINFOEXW mi;
+        ZeroMemory(&mi, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        if (Real_GetMonitorInfoW(cached, &mi) && IsSurroundMonitorInfo(mi)) {
+            return cached;
+        }
+    }
+    HMONITOR found = NULL;
+    if (Real_EnumDisplayMonitors) {
+        Real_EnumDisplayMonitors(NULL, NULL, FindSurroundEnumProc, (LPARAM)&found);
+    }
+    if (found) g_realSurroundMon = found;
+    return found;
+}
+
+static void SplitSurroundInfo(const MONITORINFOEXW& full, int cols, int col, MONITORINFOEXW& out) {
+    out = full;
+    if (cols <= 1) return;
+    if (col < 0) col = 0;
+    if (col >= cols) col = cols - 1;
+
+    int totalW = full.rcMonitor.right - full.rcMonitor.left;
+    int colW   = totalW / cols;
+    int colL   = full.rcMonitor.left + col * colW;
+    int colR   = (col == cols - 1) ? full.rcMonitor.right : (colL + colW);
+
+    out.rcMonitor.left  = colL;
+    out.rcMonitor.right = colR;
+    if (out.rcWork.left < colL)  out.rcWork.left  = colL;
+    if (out.rcWork.right > colR) out.rcWork.right = colR;
+
+    if (col > 0) {
+        out.dwFlags &= ~MONITORINFOF_PRIMARY;
+        size_t len = wcslen(out.szDevice);
+        if (len + 2 < CCHDEVICENAME) {
+            out.szDevice[len]     = L'_';
+            out.szDevice[len + 1] = (wchar_t)(L'1' + col);
+            out.szDevice[len + 2] = L'\0';
+        }
+    }
+}
+
+static int XToColumn(int x, const MONITORINFOEXW& full, int cols) {
+    int monW = full.rcMonitor.right - full.rcMonitor.left;
+    int colW = monW / cols;
+    if (colW <= 0) return 0;
+    int c = (x - full.rcMonitor.left) / colW;
+    if (c < 0) c = 0;
+    if (c >= cols) c = cols - 1;
+    return c;
+}
+
+static int GetColForHwnd(HWND hwnd, const MONITORINFOEXW& full, int cols) {
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (!root) root = hwnd;
+
+    int monW = full.rcMonitor.right - full.rcMonitor.left;
+    int colW = monW / cols;
+
+    if (!IsIconic(root)) {
+        RECT rc;
+        if (GetWindowRect(root, &rc)) {
+            int w = rc.right - rc.left;
+            if (w > 0 && w <= (colW + 32)) {
+                int col = XToColumn(rc.left + w / 2, full, cols);
+                SetPropW(root, L"SSM_Col", (HANDLE)(ULONG_PTR)(col + 1));
+                return col;
+            } else if (w > (colW + 32) && w < (monW - 64) && !(GetWindowLongW(root, GWL_STYLE) & WS_MAXIMIZE)) {
+                POINT pt;
+                if (GetCursorPos(&pt) && pt.x >= full.rcMonitor.left && pt.x < full.rcMonitor.right) {
+                    int col = XToColumn(pt.x, full, cols);
+                    SetPropW(root, L"SSM_Col", (HANDLE)(ULONG_PTR)(col + 1));
+                    return col;
+                }
+                int col = XToColumn(rc.left + w / 2, full, cols);
+                SetPropW(root, L"SSM_Col", (HANDLE)(ULONG_PTR)(col + 1));
+                return col;
+            }
+        }
+    }
+
+    ULONG_PTR saved = (ULONG_PTR)GetPropW(root, L"SSM_Col");
+    if (saved >= 1 && (int)saved <= cols) {
+        return (int)(saved - 1);
+    }
+
+    WINDOWPLACEMENT wp;
+    ZeroMemory(&wp, sizeof(wp));
+    wp.length = sizeof(wp);
+    if (GetWindowPlacement(root, &wp)) {
+        int nw = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+        if (nw > 0 && nw < (monW - 64)) {
+            int col = XToColumn(wp.rcNormalPosition.left + nw / 2, full, cols);
+            SetPropW(root, L"SSM_Col", (HANDLE)(ULONG_PTR)(col + 1));
+            return col;
+        }
+    }
+
+    POINT pt;
+    if (GetCursorPos(&pt)) {
+        int col = XToColumn(pt.x, full, cols);
+        SetPropW(root, L"SSM_Col", (HANDLE)(ULONG_PTR)(col + 1));
+        return col;
+    }
+    return 0;
+}
+
+static bool IsVirtualSplitActive() {
+    return !g_shuttingDown && g_cfg.enabled && g_cfg.splitFullscreen && !g_userExcluded && !g_isExplorer;
+}
+
+struct EnumMonCtx {
+    MONITORENUMPROC userProc;
+    LPARAM          userData;
+    bool            hasClip;
+    RECT            clipRect;
+};
+
+static BOOL CALLBACK InternalMonEnumProc(HMONITOR hMon, HDC hdcMon, LPRECT lprcMon, LPARAM lParam) {
+    EnumMonCtx* ctx = (EnumMonCtx*)lParam;
+    MONITORINFOEXW mi;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+
+    if (IsVirtualSplitActive() && Real_GetMonitorInfoW && Real_GetMonitorInfoW(hMon, &mi)) {
+        int cols = GetSurroundColumns(mi);
+        if (cols > 1) {
+            g_realSurroundMon = hMon;
+            RECT base = lprcMon ? *lprcMon : mi.rcMonitor;
+            int totalW = base.right - base.left;
+            int colW   = totalW / cols;
+
+            for (int c = 0; c < cols; ++c) {
+                int colL = base.left + c * colW;
+                int colR = (c == cols - 1) ? base.right : (colL + colW);
+                RECT rCol = { colL, base.top, colR, base.bottom };
+                RECT tmp;
+                if (!ctx->hasClip || IntersectRect(&tmp, &rCol, &ctx->clipRect)) {
+                    RECT pass = ctx->hasClip ? tmp : rCol;
+                    if (!ctx->userProc(VirtualHandleForCol(hMon, c), hdcMon, &pass, ctx->userData)) {
+                        return FALSE;
+                    }
+                }
+            }
+            return TRUE;
+        }
+    }
+    return ctx->userProc(hMon, hdcMon, lprcMon, ctx->userData);
+}
+
+static BOOL WINAPI Hook_EnumDisplayMonitors(HDC hdc, LPCRECT lprcClip, MONITORENUMPROC lpfnEnum, LPARAM dwData) {
+    if (!lpfnEnum || !Real_EnumDisplayMonitors) return FALSE;
+    if (!IsVirtualSplitActive()) return Real_EnumDisplayMonitors(hdc, lprcClip, lpfnEnum, dwData);
+    EnumMonCtx ctx;
+    ctx.userProc = lpfnEnum;
+    ctx.userData = dwData;
+    ctx.hasClip  = (lprcClip != NULL && hdc == NULL);
+    if (lprcClip) ctx.clipRect = *lprcClip;
+    return Real_EnumDisplayMonitors(hdc, lprcClip, InternalMonEnumProc, (LPARAM)&ctx);
+}
+
+static BOOL WINAPI Hook_GetMonitorInfoW(HMONITOR hMon, LPMONITORINFO lpmi) {
+    if (!lpmi || !Real_GetMonitorInfoW) return FALSE;
+    DWORD cb = lpmi->cbSize;
+    if (cb != sizeof(MONITORINFO) && cb != sizeof(MONITORINFOEXW)) {
+        return Real_GetMonitorInfoW(hMon, lpmi);
+    }
+
+    int virtCol = 0;
+    if (IsVirtualColHandle(hMon, virtCol)) {
+        HMONITOR realMon = ResolveRealSurroundMonitor();
+        if (!realMon) return FALSE;
+        MONITORINFOEXW full, split;
+        ZeroMemory(&full, sizeof(full));
+        full.cbSize = sizeof(full);
+        if (!Real_GetMonitorInfoW(realMon, &full)) return FALSE;
+        int cols = IsVirtualSplitActive() ? GetSurroundColumns(full) : 1;
+        if (cols > 1) {
+            SplitSurroundInfo(full, cols, virtCol, split);
+        } else {
+            split = full;
+        }
+        split.cbSize = cb;
+        memcpy(lpmi, &split, cb);
+        return TRUE;
+    }
+
+    MONITORINFOEXW full, split;
+    ZeroMemory(&full, sizeof(full));
+    full.cbSize = sizeof(full);
+    if (!Real_GetMonitorInfoW(hMon, &full)) return FALSE;
+
+    if (IsVirtualSplitActive()) {
+        int cols = GetSurroundColumns(full);
+        if (cols > 1) {
+            g_realSurroundMon = hMon;
+            SplitSurroundInfo(full, cols, 0, split);
+            split.cbSize = cb;
+            memcpy(lpmi, &split, cb);
+            return TRUE;
+        }
+    }
+
+    full.cbSize = cb;
+    memcpy(lpmi, &full, cb);
+    return TRUE;
+}
+
+static BOOL WINAPI Hook_GetMonitorInfoA(HMONITOR hMon, LPMONITORINFO lpmi) {
+    if (!lpmi || !Real_GetMonitorInfoA) return FALSE;
+    DWORD cb = lpmi->cbSize;
+    if (cb != sizeof(MONITORINFO) && cb != sizeof(MONITORINFOEXA)) {
+        return Real_GetMonitorInfoA(hMon, lpmi);
+    }
+
+    MONITORINFOEXW wmi;
+    ZeroMemory(&wmi, sizeof(wmi));
+    wmi.cbSize = sizeof(wmi);
+    if (!Hook_GetMonitorInfoW(hMon, (LPMONITORINFO)&wmi)) return FALSE;
+
+    lpmi->rcMonitor = wmi.rcMonitor;
+    lpmi->rcWork    = wmi.rcWork;
+    lpmi->dwFlags   = wmi.dwFlags;
+    if (cb == sizeof(MONITORINFOEXA)) {
+        LPMONITORINFOEXA lpmia = (LPMONITORINFOEXA)lpmi;
+        WideCharToMultiByte(CP_ACP, 0, wmi.szDevice, -1, lpmia->szDevice, CCHDEVICENAME, NULL, NULL);
+    }
+    return TRUE;
+}
+
+static HMONITOR WINAPI Hook_MonitorFromPoint(POINT pt, DWORD dwFlags) {
+    if (!Real_MonitorFromPoint) return NULL;
+    HMONITOR h = Real_MonitorFromPoint(pt, dwFlags);
+    if (IsVirtualSplitActive() && h && Real_GetMonitorInfoW) {
+        MONITORINFOEXW full;
+        ZeroMemory(&full, sizeof(full));
+        full.cbSize = sizeof(full);
+        if (Real_GetMonitorInfoW(h, &full)) {
+            int cols = GetSurroundColumns(full);
+            if (cols > 1) {
+                g_realSurroundMon = h;
+                int col = XToColumn(pt.x, full, cols);
+                return VirtualHandleForCol(h, col);
+            }
+        }
+    }
+    return h;
+}
+
+static HMONITOR WINAPI Hook_MonitorFromRect(LPCRECT lprc, DWORD dwFlags) {
+    if (!Real_MonitorFromRect) return NULL;
+    HMONITOR h = Real_MonitorFromRect(lprc, dwFlags);
+    if (IsVirtualSplitActive() && h && lprc && Real_GetMonitorInfoW) {
+        MONITORINFOEXW full;
+        ZeroMemory(&full, sizeof(full));
+        full.cbSize = sizeof(full);
+        if (Real_GetMonitorInfoW(h, &full)) {
+            int cols = GetSurroundColumns(full);
+            if (cols > 1) {
+                g_realSurroundMon = h;
+                LONG totalW = full.rcMonitor.right - full.rcMonitor.left;
+                LONG colW   = totalW / cols;
+                int  bestCol = 0;
+                LONG bestOv  = -1;
+                for (int c = 0; c < cols; ++c) {
+                    LONG colL = full.rcMonitor.left + c * colW;
+                    LONG colR = (c == cols - 1) ? full.rcMonitor.right : (colL + colW);
+                    LONG ov   = MinL(lprc->right, colR) - MaxL(lprc->left, colL);
+                    if (ov < 0) ov = 0;
+                    if (ov > bestOv) {
+                        bestOv  = ov;
+                        bestCol = c;
+                    }
+                }
+                if (bestOv == 0) {
+                    LONG cx = lprc->left + (lprc->right - lprc->left) / 2;
+                    bestCol = XToColumn((int)cx, full, cols);
+                }
+                return VirtualHandleForCol(h, bestCol);
+            }
+        }
+    }
+    return h;
+}
+
+static HMONITOR WINAPI Hook_MonitorFromWindow(HWND hwnd, DWORD dwFlags) {
+    if (!Real_MonitorFromWindow) return NULL;
+    HMONITOR h = Real_MonitorFromWindow(hwnd, dwFlags);
+    if (IsVirtualSplitActive() && h && hwnd && Real_GetMonitorInfoW) {
+        MONITORINFOEXW full;
+        ZeroMemory(&full, sizeof(full));
+        full.cbSize = sizeof(full);
+        if (Real_GetMonitorInfoW(h, &full)) {
+            int cols = GetSurroundColumns(full);
+            if (cols > 1) {
+                g_realSurroundMon = h;
+                int col = GetColForHwnd(hwnd, full, cols);
+                return VirtualHandleForCol(h, col);
+            }
+        }
+    }
+    return h;
+}
+
+static int WINAPI Hook_GetSystemMetrics(int nIndex) {
+    if (!Real_GetSystemMetrics) return 0;
+    int val = Real_GetSystemMetrics(nIndex);
+    if (!IsVirtualSplitActive()) return val;
+
+    if (nIndex == SM_CMONITORS) {
+        HMONITOR realMon = ResolveRealSurroundMonitor();
+        if (realMon && Real_GetMonitorInfoW) {
+            MONITORINFOEXW full;
+            ZeroMemory(&full, sizeof(full));
+            full.cbSize = sizeof(full);
+            if (Real_GetMonitorInfoW(realMon, &full)) {
+                int cols = GetSurroundColumns(full);
+                if (cols > 1) return val + (cols - 1);
+            }
+        }
+    } else if (nIndex == SM_CXSCREEN || nIndex == SM_CXFULLSCREEN) {
+        POINT ptZero = { 0, 0 };
+        HMONITOR hPrim = Real_MonitorFromPoint ? Real_MonitorFromPoint(ptZero, MONITOR_DEFAULTTOPRIMARY) : NULL;
+        if (hPrim && Real_GetMonitorInfoW) {
+            MONITORINFOEXW full;
+            ZeroMemory(&full, sizeof(full));
+            full.cbSize = sizeof(full);
+            if (Real_GetMonitorInfoW(hPrim, &full) && (full.dwFlags & MONITORINFOF_PRIMARY)) {
+                int cols = GetSurroundColumns(full);
+                if (cols > 1) return val / cols;
+            }
+        }
+    }
+    return val;
+}
+
+static HRESULT WINAPI Hook_GetDpiForMonitor(HMONITOR hMon, int dpiType, UINT* dpiX, UINT* dpiY) {
+    if (!Real_GetDpiForMonitor) return E_FAIL;
+    int virtCol = 0;
+    if (IsVirtualColHandle(hMon, virtCol)) {
+        HMONITOR realMon = ResolveRealSurroundMonitor();
+        if (realMon) hMon = realMon;
+    }
+    return Real_GetDpiForMonitor(hMon, dpiType, dpiX, dpiY);
+}
+
+static void PatchOrRestoreModuleIAT(HMODULE hMod, bool restore);
+
+static FARPROC WINAPI Hook_GetProcAddress(HMODULE hModule, LPCSTR lpProcName) {
+    FARPROC orig = Real_GetProcAddress ? Real_GetProcAddress(hModule, lpProcName) : NULL;
+    if (g_shuttingDown || !orig || !lpProcName || HIWORD(lpProcName) == 0) return orig;
+
+    if (orig == (FARPROC)Real_EnumDisplayMonitors) return (FARPROC)Hook_EnumDisplayMonitors;
+    if (orig == (FARPROC)Real_GetMonitorInfoW)     return (FARPROC)Hook_GetMonitorInfoW;
+    if (orig == (FARPROC)Real_GetMonitorInfoA)     return (FARPROC)Hook_GetMonitorInfoA;
+    if (orig == (FARPROC)Real_MonitorFromWindow)   return (FARPROC)Hook_MonitorFromWindow;
+    if (orig == (FARPROC)Real_MonitorFromRect)     return (FARPROC)Hook_MonitorFromRect;
+    if (orig == (FARPROC)Real_MonitorFromPoint)    return (FARPROC)Hook_MonitorFromPoint;
+    if (orig == (FARPROC)Real_GetSystemMetrics)    return (FARPROC)Hook_GetSystemMetrics;
+    if (orig == (FARPROC)Real_GetDpiForMonitor)    return (FARPROC)Hook_GetDpiForMonitor;
+    return orig;
+}
+
+static bool IsSystemCoreModule(const wchar_t* baseName) {
+    if (!baseName) return true;
+    static const wchar_t* const kSkip[] = {
+        L"ntdll.dll", L"kernel32.dll", L"kernelbase.dll", L"win32u.dll",
+        L"user32.dll", L"gdi32.dll", L"gdi32full.dll", L"shcore.dll",
+        L"dwmapi.dll", L"comctl32.dll", L"msvcrt.dll", L"ucrtbase.dll",
+        L"rpcrt4.dll", L"combase.dll", L"sechost.dll", L"advapi32.dll"
+    };
+    for (size_t i = 0; i < sizeof(kSkip) / sizeof(kSkip[0]); ++i) {
+        if (_wcsicmp(baseName, kSkip[i]) == 0) return true;
+    }
+    return false;
+}
+
+static HMODULE WINAPI Hook_LoadLibraryW(LPCWSTR lpLibFileName) {
+    HMODULE h = Real_LoadLibraryW(lpLibFileName);
+    if (!g_shuttingDown && h && h != g_hSelf) PatchOrRestoreModuleIAT(h, false);
+    return h;
+}
+static HMODULE WINAPI Hook_LoadLibraryA(LPCSTR lpLibFileName) {
+    HMODULE h = Real_LoadLibraryA(lpLibFileName);
+    if (!g_shuttingDown && h && h != g_hSelf) PatchOrRestoreModuleIAT(h, false);
+    return h;
+}
+static HMODULE WINAPI Hook_LoadLibraryExW(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
+    HMODULE h = Real_LoadLibraryExW(lpLibFileName, hFile, dwFlags);
+    if (!g_shuttingDown && h && h != g_hSelf && !(dwFlags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
+        PatchOrRestoreModuleIAT(h, false);
+    }
+    return h;
+}
+static HMODULE WINAPI Hook_LoadLibraryExA(LPCSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
+    HMODULE h = Real_LoadLibraryExA(lpLibFileName, hFile, dwFlags);
+    if (!g_shuttingDown && h && h != g_hSelf && !(dwFlags & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
+        PatchOrRestoreModuleIAT(h, false);
+    }
+    return h;
+}
+
+struct HookPair { FARPROC target; FARPROC detour; };
+
+static void PatchOrRestoreModuleIAT(HMODULE hMod, bool restore) {
+    if (!hMod || hMod == g_hSelf || g_isExplorer) return;
+
+    if (!restore) {
+        wchar_t modPath[MAX_PATH];
+        if (GetModuleFileNameW(hMod, modPath, MAX_PATH) == 0) return;
+        const wchar_t* base = wcsrchr(modPath, L'\\');
+        base = base ? (base + 1) : modPath;
+        if (IsSystemCoreModule(base)) return;
+    } else {
+        HMODULE tmp = NULL;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)hMod, &tmp) || tmp != hMod) {
+            return;
+        }
+    }
+
+    BYTE* baseAddr = (BYTE*)hMod;
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)baseAddr;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(baseAddr + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+
+    IMAGE_DATA_DIRECTORY impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (impDir.VirtualAddress == 0 || impDir.Size == 0) return;
+
+    HookPair pairs[] = {
+        { (FARPROC)Real_EnumDisplayMonitors, (FARPROC)Hook_EnumDisplayMonitors },
+        { (FARPROC)Real_GetMonitorInfoW,     (FARPROC)Hook_GetMonitorInfoW     },
+        { (FARPROC)Real_GetMonitorInfoA,     (FARPROC)Hook_GetMonitorInfoA     },
+        { (FARPROC)Real_MonitorFromWindow,   (FARPROC)Hook_MonitorFromWindow   },
+        { (FARPROC)Real_MonitorFromRect,     (FARPROC)Hook_MonitorFromRect     },
+        { (FARPROC)Real_MonitorFromPoint,    (FARPROC)Hook_MonitorFromPoint    },
+        { (FARPROC)Real_GetSystemMetrics,    (FARPROC)Hook_GetSystemMetrics    },
+        { (FARPROC)Real_GetDpiForMonitor,    (FARPROC)Hook_GetDpiForMonitor    },
+        { (FARPROC)Real_GetProcAddress,      (FARPROC)Hook_GetProcAddress      },
+        { (FARPROC)Real_LoadLibraryW,        (FARPROC)Hook_LoadLibraryW        },
+        { (FARPROC)Real_LoadLibraryA,        (FARPROC)Hook_LoadLibraryA        },
+        { (FARPROC)Real_LoadLibraryExW,      (FARPROC)Hook_LoadLibraryExW      },
+        { (FARPROC)Real_LoadLibraryExA,      (FARPROC)Hook_LoadLibraryExA      }
+    };
+
+    bool anyPatched = false;
+    IMAGE_IMPORT_DESCRIPTOR* desc = (IMAGE_IMPORT_DESCRIPTOR*)(baseAddr + impDir.VirtualAddress);
+    for (; desc->Name != 0; ++desc) {
+        if (!desc->FirstThunk) continue;
+        IMAGE_THUNK_DATA* thunk = (IMAGE_THUNK_DATA*)(baseAddr + desc->FirstThunk);
+        for (; thunk->u1.Function != 0; ++thunk) {
+            FARPROC cur = (FARPROC)thunk->u1.Function;
+            for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+                FARPROC match = restore ? pairs[i].detour : pairs[i].target;
+                FARPROC repl  = restore ? pairs[i].target : pairs[i].detour;
+                if (match && repl && cur == match) {
+                    DWORD oldProt = 0;
+                    if (VirtualProtect(&thunk->u1.Function, sizeof(ULONG_PTR), PAGE_READWRITE, &oldProt)) {
+                        thunk->u1.Function = (ULONG_PTR)repl;
+                        VirtualProtect(&thunk->u1.Function, sizeof(ULONG_PTR), oldProt, &oldProt);
+                        anyPatched = true;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!restore && anyPatched && g_lockReady) {
+        EnterCriticalSection(&g_lock);
+        bool exists = false;
+        for (int i = 0; i < g_patchedModCount; ++i) {
+            if (g_patchedMods[i] == hMod) { exists = true; break; }
+        }
+        if (!exists && g_patchedModCount < 256) {
+            g_patchedMods[g_patchedModCount++] = hMod;
+        }
+        LeaveCriticalSection(&g_lock);
+    }
+}
+
+static void UnpatchAllModules() {
+    if (!g_lockReady || g_isExplorer) return;
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_patchedModCount; ++i) {
+        PatchOrRestoreModuleIAT(g_patchedMods[i], true);
+    }
+    g_patchedModCount = 0;
+    LeaveCriticalSection(&g_lock);
+}
+
+static BOOL CALLBACK NotifyDisplayChangeEnumProc(HWND hwnd, LPARAM lParam) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == (DWORD)lParam) {
+        PostMessageW(hwnd, WM_DISPLAYCHANGE, 32, MAKELPARAM(1920, 1080));
+    }
+    return TRUE;
+}
+
+static BOOL CALLBACK InitProcessOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
+    LoadConfig();
+    g_msgAttach = RegisterWindowMessageW(L"SurroundSplit_AttachMsg");
+    g_msgDetach = RegisterWindowMessageW(L"SurroundSplit_DetachMsg");
+    g_msgReload = RegisterWindowMessageW(L"SurroundSplit_ReloadMsg");
+
+    HMODULE hUser32   = GetModuleHandleW(L"user32.dll");
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    HMODULE hShcore   = GetModuleHandleW(L"shcore.dll");
+    if (!hShcore) hShcore = LoadLibraryW(L"shcore.dll");
+    HMODULE hComCtl   = GetModuleHandleW(L"comctl32.dll");
+    if (!hComCtl) hComCtl = LoadLibraryW(L"comctl32.dll");
+
+    if (hKernel32) {
+        Real_GetProcAddress = (PFN_GetProcAddress)GetProcAddress(hKernel32, "GetProcAddress");
+        Real_LoadLibraryW   = (PFN_LoadLibraryW)GetProcAddress(hKernel32, "LoadLibraryW");
+        Real_LoadLibraryA   = (PFN_LoadLibraryA)GetProcAddress(hKernel32, "LoadLibraryA");
+        Real_LoadLibraryExW = (PFN_LoadLibraryExW)GetProcAddress(hKernel32, "LoadLibraryExW");
+        Real_LoadLibraryExA = (PFN_LoadLibraryExA)GetProcAddress(hKernel32, "LoadLibraryExA");
+    }
+    if (hUser32) {
+        Real_EnumDisplayMonitors = (PFN_EnumDisplayMonitors)GetProcAddress(hUser32, "EnumDisplayMonitors");
+        Real_GetMonitorInfoW     = (PFN_GetMonitorInfoW)GetProcAddress(hUser32, "GetMonitorInfoW");
+        Real_GetMonitorInfoA     = (PFN_GetMonitorInfoA)GetProcAddress(hUser32, "GetMonitorInfoA");
+        Real_MonitorFromWindow   = (PFN_MonitorFromWindow)GetProcAddress(hUser32, "MonitorFromWindow");
+        Real_MonitorFromRect     = (PFN_MonitorFromRect)GetProcAddress(hUser32, "MonitorFromRect");
+        Real_MonitorFromPoint    = (PFN_MonitorFromPoint)GetProcAddress(hUser32, "MonitorFromPoint");
+        Real_GetSystemMetrics    = (PFN_GetSystemMetrics)GetProcAddress(hUser32, "GetSystemMetrics");
+        fnGetDpiForWindow        = (PFN_GetDpiForWindow)GetProcAddress(hUser32, "GetDpiForWindow");
+        fnGetSystemMetricsForDpi = (PFN_GetSystemMetricsForDpi)GetProcAddress(hUser32, "GetSystemMetricsForDpi");
+    }
+    if (hShcore) {
+        Real_GetDpiForMonitor = (PFN_GetDpiForMonitor)GetProcAddress(hShcore, "GetDpiForMonitor");
+    }
+    if (hComCtl) {
+        fnSetWindowSubclass = (PFN_SetWindowSubclass)GetProcAddress(hComCtl, "SetWindowSubclass");
+        if (!fnSetWindowSubclass) fnSetWindowSubclass = (PFN_SetWindowSubclass)GetProcAddress(hComCtl, MAKEINTRESOURCEA(410));
+        fnRemoveWindowSubclass = (PFN_RemoveWindowSubclass)GetProcAddress(hComCtl, "RemoveWindowSubclass");
+        if (!fnRemoveWindowSubclass) fnRemoveWindowSubclass = (PFN_RemoveWindowSubclass)GetProcAddress(hComCtl, MAKEINTRESOURCEA(412));
+        fnDefSubclassProc = (PFN_DefSubclassProc)GetProcAddress(hComCtl, "DefSubclassProc");
+        if (!fnDefSubclassProc) fnDefSubclassProc = (PFN_DefSubclassProc)GetProcAddress(hComCtl, MAKEINTRESOURCEA(413));
+    }
+
+    if (!g_isExplorer) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+        if (snap != INVALID_HANDLE_VALUE) {
+            MODULEENTRY32W me;
+            ZeroMemory(&me, sizeof(me));
+            me.dwSize = sizeof(me);
+            if (Module32FirstW(snap, &me)) {
+                do {
+                    PatchOrRestoreModuleIAT(me.hModule, false);
+                } while (Module32NextW(snap, &me));
+            }
+            CloseHandle(snap);
+        } else {
+            PatchOrRestoreModuleIAT(GetModuleHandleW(NULL), false);
+        }
+
+        if (ResolveRealSurroundMonitor() != NULL) {
+            EnumWindows(NotifyDisplayChangeEnumProc, (LPARAM)GetCurrentProcessId());
+        }
+    }
+    return TRUE;
+}
+
+static void EnsureInitialized() {
+    InitOnceExecuteOnce(&g_initOnce, InitProcessOnceCallback, NULL, NULL);
+}
+
+static bool IsEligibleTopLevelWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+    if (style & WS_CHILD) return false;
+    if (GetAncestor(hwnd, GA_PARENT) != GetDesktopWindow()) return false;
+
+    wchar_t cls[64];
+    cls[0] = L'\0';
+    GetClassNameW(hwnd, cls, 64);
+
+    if (_wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+        _wcsicmp(cls, L"SecondaryTrayWnd") == 0 ||
+        _wcsicmp(cls, L"Progman") == 0 ||
+        _wcsicmp(cls, L"WorkerW") == 0 ||
+        _wcsicmp(cls, L"#32768") == 0 ||
+        _wcsicmp(cls, L"tooltips_class32") == 0 ||
+        _wcsicmp(cls, L"SysShadow") == 0) {
+        return false;
+    }
+    if (g_isExplorer) {
+        return (_wcsicmp(cls, L"CabinetWClass") == 0 || _wcsicmp(cls, L"ExploreWClass") == 0);
+    }
+    return true;
+}
+
+static void GetWindowFramePadding(HWND hwnd, int& fx, int& fy) {
+    LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+    if (!(style & WS_THICKFRAME)) {
+        fx = 0;
+        fy = 0;
+        return;
+    }
+    if (fnGetDpiForWindow && fnGetSystemMetricsForDpi) {
+        UINT dpi = fnGetDpiForWindow(hwnd);
+        if (dpi > 0) {
+            fx = fnGetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + fnGetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            fy = fnGetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + fnGetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            return;
+        }
+    }
+    int cxSize = Real_GetSystemMetrics ? Real_GetSystemMetrics(SM_CXSIZEFRAME) : GetSystemMetrics(SM_CXSIZEFRAME);
+    int cySize = Real_GetSystemMetrics ? Real_GetSystemMetrics(SM_CYSIZEFRAME) : GetSystemMetrics(SM_CYSIZEFRAME);
+    int cxPad  = Real_GetSystemMetrics ? Real_GetSystemMetrics(SM_CXPADDEDBORDER) : GetSystemMetrics(SM_CXPADDEDBORDER);
+    fx = cxSize + cxPad;
+    fy = cySize + cxPad;
+}
+
+static void ComputeSplitMaxBounds(const MONITORINFOEXW& full, int cols, int col, int fx, int fy, int& outX, int& outY, int& outW, int& outH) {
+    MONITORINFOEXW split;
+    SplitSurroundInfo(full, cols, col, split);
+    int workW = split.rcWork.right - split.rcWork.left;
+    int workH = split.rcWork.bottom - split.rcWork.top;
+    outY = split.rcWork.top - fy;
+    outH = workH + fy * 2;
+    if (g_cfg.zeroSpillBorders) {
+        outX = split.rcWork.left;
+        outW = workW;
+    } else {
+        outX = split.rcWork.left - fx;
+        outW = workW + fx * 2;
+    }
+}
+
+static bool IsSpanFullscreenWanted(HWND hwnd) {
+    if (IsSpanModifierPressed()) return true;
+    ULONG_PTR mode = (ULONG_PTR)GetPropW(hwnd, L"SSM_SpanFS");
+    if (mode == 2) return true;
+    if (mode == 1) {
+        DWORD tick = (DWORD)(ULONG_PTR)GetPropW(hwnd, L"SSM_SpanTick");
+        DWORD now = GetTickCount() | 1;
+        if (tick != 0 && (now - tick) < 2500) return true;
+        RemovePropW(hwnd, L"SSM_SpanFS");
+        RemovePropW(hwnd, L"SSM_SpanTick");
+    }
+    return false;
+}
+
+static void ApplyDwmCleanEdges(HWND hwnd, bool borderlessSquare) {
+    if (borderlessSquare && g_cfg.zeroSpillBorders) {
+        if (!GetPropW(hwnd, L"SSM_DwmMax")) {
+            COLORREF noBorder = 0xFFFFFFFE;
+            DWORD noRound = 1; // DWMWCP_DONOTROUND
+            DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &noBorder, sizeof(noBorder));
+            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &noRound, sizeof(noRound));
+            SetPropW(hwnd, L"SSM_DwmMax", (HANDLE)1);
+        }
+    } else {
+        if (GetPropW(hwnd, L"SSM_DwmMax")) {
+            COLORREF defBorder = 0xFFFFFFFF;
+            DWORD defRound = 0; // DWMWCP_DEFAULT
+            DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &defBorder, sizeof(defBorder));
+            DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &defRound, sizeof(defRound));
+            RemovePropW(hwnd, L"SSM_DwmMax");
+        }
+    }
+}
+
+static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR) {
+    if (g_msgDetach != 0 && uMsg == g_msgDetach) {
+        ApplyDwmCleanEdges(hwnd, false);
+        RemovePropW(hwnd, L"SSM_SpanMax");
+        RemovePropW(hwnd, L"SSM_SpanFS");
+        RemovePropW(hwnd, L"SSM_SpanTick");
+        if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
+        RemovePropW(hwnd, L"SSM_Sub");
+        return 0;
+    }
+
+    if (uMsg == WM_NCDESTROY) {
+        LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
+        if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
+        RemovePropW(hwnd, L"SSM_Sub");
+        return lr;
+    }
+
+    if (uMsg == WM_NCCALCSIZE && wParam == TRUE && lParam != 0) {
+        if (!g_shuttingDown && g_cfg.enabled && !g_userExcluded && g_cfg.splitMaximize && g_cfg.zeroSpillBorders &&
+            IsEligibleTopLevelWindow(hwnd) && (GetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZE) && !GetPropW(hwnd, L"SSM_SpanMax")) {
+            HMONITOR hMon = Real_MonitorFromWindow ? Real_MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
+            MONITORINFOEXW full;
+            ZeroMemory(&full, sizeof(full));
+            full.cbSize = sizeof(full);
+            if (hMon && Real_GetMonitorInfoW && Real_GetMonitorInfoW(hMon, &full)) {
+                int cols = GetSurroundColumns(full);
+                if (cols > 1) {
+                    int fx = 0, fy = 0;
+                    GetWindowFramePadding(hwnd, fx, fy);
+                    if (fx > 0) {
+                        NCCALCSIZE_PARAMS* nccsp = (NCCALCSIZE_PARAMS*)lParam;
+                        LONG origL = nccsp->rgrc[0].left;
+                        LONG origR = nccsp->rgrc[0].right;
+                        int monW = full.rcMonitor.right - full.rcMonitor.left;
+
+                        if ((origR - origL) <= (monW / cols + 8)) {
+                            nccsp->rgrc[0].left  -= fx;
+                            nccsp->rgrc[0].right += fx;
+                            LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
+                            if (nccsp->rgrc[0].left < origL)  nccsp->rgrc[0].left  = origL;
+                            if (nccsp->rgrc[0].right > origR) nccsp->rgrc[0].right = origR;
+                            return lr;
+                        }
+                    }
+                }
+            }
+        }
+        return fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
+    }
+
+    if (uMsg == WM_GETMINMAXINFO && lParam != 0) {
+        LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
+        if (!g_shuttingDown && g_cfg.enabled && !g_userExcluded && IsEligibleTopLevelWindow(hwnd)) {
+            HMONITOR hMon = Real_MonitorFromWindow ? Real_MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
+            MONITORINFOEXW full;
+            ZeroMemory(&full, sizeof(full));
+            full.cbSize = sizeof(full);
+
+            if (hMon && Real_GetMonitorInfoW && Real_GetMonitorInfoW(hMon, &full)) {
+                int cols = GetSurroundColumns(full);
+                if (cols > 1) {
+                    g_realSurroundMon = hMon;
+                    int fx = 0, fy = 0;
+                    GetWindowFramePadding(hwnd, fx, fy);
+                    MINMAXINFO* mmi = (MINMAXINFO*)lParam;
+
+                    if (!g_cfg.splitMaximize || IsSpanModifierPressed()) {
+                        SetPropW(hwnd, L"SSM_SpanMax", (HANDLE)1);
+                        int desiredW = (full.rcWork.right - full.rcWork.left) + fx * 2;
+                        int desiredH = (full.rcWork.bottom - full.rcWork.top) + fy * 2;
+                        mmi->ptMaxPosition.x = (full.rcWork.left - full.rcMonitor.left) - fx;
+                        mmi->ptMaxPosition.y = (full.rcWork.top - full.rcMonitor.top) - fy;
+                        mmi->ptMaxSize.x     = desiredW;
+                        mmi->ptMaxSize.y     = desiredH;
+                        if (mmi->ptMaxTrackSize.x < desiredW) mmi->ptMaxTrackSize.x = desiredW;
+                        if (mmi->ptMaxTrackSize.y < desiredH) mmi->ptMaxTrackSize.y = desiredH;
+                    } else {
+                        int col = GetColForHwnd(hwnd, full, cols);
+                        int winX = 0, winY = 0, winW = 0, winH = 0;
+                        ComputeSplitMaxBounds(full, cols, col, fx, fy, winX, winY, winW, winH);
+
+                        mmi->ptMaxPosition.x = winX - full.rcMonitor.left;
+                        mmi->ptMaxPosition.y = winY - full.rcMonitor.top;
+                        mmi->ptMaxSize.x     = winW;
+                        mmi->ptMaxSize.y     = winH;
+                        if (mmi->ptMaxTrackSize.x < winW) mmi->ptMaxTrackSize.x = winW;
+                        if (mmi->ptMaxTrackSize.y < winH) mmi->ptMaxTrackSize.y = winH;
+                    }
+
+                    ApplyDwmCleanEdges(hwnd, true);
+                    return 0;
+                }
+            }
+        }
+        return lr;
+    }
+
+    if (uMsg == WM_WINDOWPOSCHANGING && lParam != 0) {
+        LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
+        if (!g_shuttingDown && g_cfg.enabled && !g_userExcluded && IsEligibleTopLevelWindow(hwnd)) {
+            WINDOWPOS* wp = (WINDOWPOS*)lParam;
+            HMONITOR hMon = Real_MonitorFromWindow ? Real_MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
+            MONITORINFOEXW full;
+            ZeroMemory(&full, sizeof(full));
+            full.cbSize = sizeof(full);
+
+            if (hMon && Real_GetMonitorInfoW && Real_GetMonitorInfoW(hMon, &full)) {
+                int cols = GetSurroundColumns(full);
+                if (cols > 1) {
+                    int monW = full.rcMonitor.right - full.rcMonitor.left;
+                    int monH = full.rcMonitor.bottom - full.rcMonitor.top;
+                    int colW = monW / cols;
+                    LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+
+                    if (style & WS_MAXIMIZE) {
+                        RemovePropW(hwnd, L"SSM_SpanFS");
+                        RemovePropW(hwnd, L"SSM_SpanTick");
+
+                        if (!g_cfg.splitMaximize || IsSpanModifierPressed()) {
+                            SetPropW(hwnd, L"SSM_SpanMax", (HANDLE)1);
+                        }
+
+                        if (g_cfg.splitMaximize && !GetPropW(hwnd, L"SSM_SpanMax") && !(wp->flags & SWP_NOSIZE)) {
+                            int col = (!(wp->flags & SWP_NOMOVE) && wp->cx > 0 && wp->cx <= (colW + 32))
+                                      ? XToColumn(wp->x + wp->cx / 2, full, cols)
+                                      : GetColForHwnd(hwnd, full, cols);
+                            SetPropW(hwnd, L"SSM_Col", (HANDLE)(ULONG_PTR)(col + 1));
+
+                            int fx = 0, fy = 0;
+                            GetWindowFramePadding(hwnd, fx, fy);
+                            int winX = 0, winY = 0, winW = 0, winH = 0;
+                            ComputeSplitMaxBounds(full, cols, col, fx, fy, winX, winY, winW, winH);
+
+                            wp->x  = winX;
+                            wp->y  = winY;
+                            wp->cx = winW;
+                            wp->cy = winH;
+                            wp->flags &= ~SWP_NOMOVE;
+                        }
+                        ApplyDwmCleanEdges(hwnd, true);
+                    } else {
+                        RemovePropW(hwnd, L"SSM_SpanMax");
+
+                        if (g_cfg.splitFullscreen && !(wp->flags & SWP_NOSIZE)) {
+                            bool isFullSurroundFS = (wp->cx >= (monW - 8) && wp->cy >= (monH - 8));
+                            bool isSingleBorderlessFS = (wp->cx >= (colW - 4) && wp->cx <= (colW + 4) &&
+                                                         wp->cy >= (monH - 2) && wp->cy <= (monH + 2) &&
+                                                         (style & WS_CAPTION) != WS_CAPTION);
+
+                            if (isFullSurroundFS || isSingleBorderlessFS) {
+                                if (IsSpanFullscreenWanted(hwnd)) {
+                                    SetPropW(hwnd, L"SSM_SpanFS", (HANDLE)2);
+                                    wp->x = full.rcMonitor.left;
+                                    if (isSingleBorderlessFS) {
+                                        wp->y  = full.rcMonitor.top;
+                                        wp->cy = monH;
+                                    }
+                                    wp->cx = monW;
+                                    wp->flags &= ~SWP_NOMOVE;
+                                } else if (isFullSurroundFS) {
+                                    int col = GetColForHwnd(hwnd, full, cols);
+                                    int colL = full.rcMonitor.left + col * colW;
+                                    int colR = (col == cols - 1) ? full.rcMonitor.right : (colL + colW);
+                                    wp->x  = colL;
+                                    wp->y  = full.rcMonitor.top;
+                                    wp->cx = colR - colL;
+                                    wp->cy = monH;
+                                    wp->flags &= ~SWP_NOMOVE;
+                                }
+                                ApplyDwmCleanEdges(hwnd, true);
+                                return lr;
+                            } else {
+                                RemovePropW(hwnd, L"SSM_SpanFS");
+                                RemovePropW(hwnd, L"SSM_SpanTick");
+                                ApplyDwmCleanEdges(hwnd, false);
+                            }
+                        } else if (!(wp->flags & SWP_NOSIZE)) {
+                            ApplyDwmCleanEdges(hwnd, false);
+                        }
+
+                        if (!(wp->flags & SWP_NOMOVE)) {
+                            int w = !(wp->flags & SWP_NOSIZE) ? wp->cx : 0;
+                            if (w <= 0) {
+                                RECT rc;
+                                if (GetWindowRect(hwnd, &rc)) w = rc.right - rc.left;
+                            }
+                            if (w > 0 && w <= (colW + 32)) {
+                                int col = XToColumn(wp->x + w / 2, full, cols);
+                                SetPropW(hwnd, L"SSM_Col", (HANDLE)(ULONG_PTR)(col + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return lr;
+    }
+
+    return fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
+}
+
+static void RefreshMaximizedBounds(HWND hwnd) {
+    if (!hwnd || !IsEligibleTopLevelWindow(hwnd)) return;
+    if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZE)) return;
+    if (!g_cfg.enabled || g_userExcluded || !g_cfg.splitMaximize) {
+        ApplyDwmCleanEdges(hwnd, false);
+        return;
+    }
+
+    HMONITOR hMon = Real_MonitorFromWindow ? Real_MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
+    if (!hMon || !Real_GetMonitorInfoW) return;
+    MONITORINFOEXW full;
+    ZeroMemory(&full, sizeof(full));
+    full.cbSize = sizeof(full);
+    if (!Real_GetMonitorInfoW(hMon, &full)) return;
+    int cols = GetSurroundColumns(full);
+    if (cols <= 1) return;
+
+    int col = GetColForHwnd(hwnd, full, cols);
+    int fx = 0, fy = 0;
+    GetWindowFramePadding(hwnd, fx, fy);
+    int winX = 0, winY = 0, winW = 0, winH = 0;
+    ComputeSplitMaxBounds(full, cols, col, fx, fy, winX, winY, winW, winH);
+    ApplyDwmCleanEdges(hwnd, true);
+    SetWindowPos(hwnd, NULL, winX, winY, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
+    if (g_shuttingDown || !fnSetWindowSubclass || !hwnd) return;
+    if (GetPropW(hwnd, L"SSM_Sub")) {
+        if (refreshNow) RefreshMaximizedBounds(hwnd);
+        return;
+    }
+    if (!IsEligibleTopLevelWindow(hwnd)) return;
+    if (GetWindowThreadProcessId(hwnd, NULL) != GetCurrentThreadId()) return;
+
+    if (fnSetWindowSubclass(hwnd, SubclassProc, kSubclassId, 0)) {
+        SetPropW(hwnd, L"SSM_Sub", (HANDLE)1);
+        if (g_lockReady) {
+            EnterCriticalSection(&g_lock);
+            if (g_subHwndCount < 512) {
+                g_subHwnds[g_subHwndCount++] = hwnd;
+            }
+            LeaveCriticalSection(&g_lock);
+        }
+        if (refreshNow) RefreshMaximizedBounds(hwnd);
+    }
+}
+
+static void DetachCurrentThreadSubclasses() {
+    if (!g_lockReady || !fnRemoveWindowSubclass) return;
+    DWORD tid = GetCurrentThreadId();
+    EnterCriticalSection(&g_lock);
+    for (int i = 0; i < g_subHwndCount; ++i) {
+        HWND h = g_subHwnds[i];
+        if (h && IsWindow(h) && GetWindowThreadProcessId(h, NULL) == tid) {
+            ApplyDwmCleanEdges(h, false);
+            RemovePropW(h, L"SSM_SpanMax");
+            RemovePropW(h, L"SSM_SpanFS");
+            RemovePropW(h, L"SSM_SpanTick");
+            fnRemoveWindowSubclass(h, SubclassProc, kSubclassId);
+            RemovePropW(h, L"SSM_Sub");
+            g_subHwnds[i] = NULL;
+        }
+    }
+    LeaveCriticalSection(&g_lock);
+}
+
+extern "C" __declspec(dllexport) LRESULT CALLBACK CallWndProcHook(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && !g_skipProcess && lParam) {
+        EnsureInitialized();
+        CWPSTRUCT* cwp = (CWPSTRUCT*)lParam;
+
+        if (g_msgDetach != 0 && cwp->message == g_msgDetach) {
+            InterlockedExchange(&g_shuttingDown, 1);
+            DetachCurrentThreadSubclasses();
+            UnpatchAllModules();
+            return CallNextHookEx(NULL, nCode, wParam, lParam);
+        }
+
+        if (g_msgReload != 0 && cwp->message == g_msgReload) {
+            LONG now = (LONG)GetTickCount();
+            LONG prev = g_lastReloadTick;
+            if ((DWORD)(now - prev) > 150) {
+                InterlockedExchange(&g_lastReloadTick, now);
+                LoadConfig();
+                if (!g_isExplorer) {
+                    EnumWindows(NotifyDisplayChangeEnumProc, (LPARAM)GetCurrentProcessId());
+                }
+            }
+            if (cwp->hwnd) RefreshMaximizedBounds(cwp->hwnd);
+            return CallNextHookEx(NULL, nCode, wParam, lParam);
+        }
+
+        if (!g_shuttingDown && cwp->hwnd) {
+            bool isAttach = (g_msgAttach != 0 && cwp->message == g_msgAttach);
+            EnsureWindowSubclassed(cwp->hwnd, isAttach);
+        }
+    }
+    return CallNextHookEx(NULL, nCode, wParam, lParam);
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_hSelf = hModule;
+        DisableThreadLibraryCalls(hModule);
+
+        wchar_t exePath[MAX_PATH];
+        if (GetModuleFileNameW(NULL, exePath, MAX_PATH) > 0) {
+            const wchar_t* base = wcsrchr(exePath, L'\\');
+            base = base ? (base + 1) : exePath;
+            wcscpy_s(g_exeBaseName, base);
+
+            if (_wcsicmp(base, L"explorer.exe") == 0) {
+                g_isExplorer = true;
+                InitializeCriticalSection(&g_lock);
+                g_lockReady = true;
+                return TRUE;
+            }
+
+            static const wchar_t* const kIgnoreExes[] = {
+                L"dwm.exe", L"csrss.exe", L"winlogon.exe", L"LogonUI.exe",
+                L"ShellExperienceHost.exe", L"StartMenuExperienceHost.exe",
+                L"SearchHost.exe", L"ShellHost.exe", L"sihost.exe",
+                L"taskhostw.exe", L"LockApp.exe", L"ScreenClippingHost.exe",
+                L"SnippingTool.exe", L"NVIDIA Overlay.exe", L"NVIDIA Share.exe",
+                L"nvcontainer.exe", L"wallpaper32.exe", L"wallpaper64.exe",
+                L"Lively.exe", L"aster.exe", L"mutenx.exe",
+                L"SurroundSplitHost64.exe", L"SurroundSplitHost32.exe",
+                L"EasyAntiCheat.exe", L"EasyAntiCheat_EOS.exe",
+                L"BEService.exe", L"BEClient2.exe", L"vgc.exe", L"vgtray.exe"
+            };
+            for (size_t i = 0; i < sizeof(kIgnoreExes) / sizeof(kIgnoreExes[0]); ++i) {
+                if (_wcsicmp(base, kIgnoreExes[i]) == 0) {
+                    g_skipProcess = true;
+                    break;
+                }
+            }
+        }
+        if (!g_skipProcess) {
+            InitializeCriticalSection(&g_lock);
+            g_lockReady = true;
+        }
+    } else if (reason == DLL_PROCESS_DETACH) {
+        InterlockedExchange(&g_shuttingDown, 1);
+        if (lpReserved == NULL && !g_skipProcess) {
+            UnpatchAllModules();
+            if (g_lockReady) {
+                DeleteCriticalSection(&g_lock);
+                g_lockReady = false;
+            }
+        }
+    }
+    return TRUE;
+}
