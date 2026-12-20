@@ -1,0 +1,12 @@
+bin/
+dist/
+build/
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.old_*
+.vs/
+.vscode/
+config.ini
