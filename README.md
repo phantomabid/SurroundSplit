@@ -1,89 +1,83 @@
-# SurroundSplit
+# SurroundSplit v2.0
 
-**Spanned Windows 11/10 Taskbar + Zero-Spill Per-Monitor Maximize & Fullscreen for NVIDIA Surround (`1x2` & `1x3`).**
+**Spanned Windows Taskbar + Zero-Spill Per-Monitor Maximize, YouTube/`F11` Fullscreen, Live Inner-Bezel Aero-Snap, Quarter Tiling & Native Settings Dashboard for NVIDIA Surround on Windows 10 & 11.**
 
-NVIDIA Surround combines two (`1x2`, e.g. `3840x1080` / `5120x1440`) or three (`1x3`, e.g. `5760x1080` / `7680x1440`) monitors into a single virtual display, which introduces five longstanding desktop problems on Windows 10 and Windows 11:
+NVIDIA Surround combines two, three, or four physical displays into a single GPU-level virtual desktop (`3840×1080`, `5760×1080`, `7680×1440`, etc.)—ideal for spanning your wallpaper and taskbar or bypassing multiseat single-GPU display limits (such as **ibik ASTER** 3-monitor setups). Out of the box, however, NVIDIA Surround creates five painful desktop problems:
 
-1. **Forced `"Confine taskbar to single display"`**: Connecting an additional non-Surround monitor forces NVIDIA's `"Confine taskbar to single display"` setting back on immediately whenever unchecked.
-2. **Broken Windows 11 DWM Borders & Duplicate `- □ X` Buttons**: NVIDIA's legacy `nvsmartmax64.dll` (dating from Windows 7/8) leaves visible outer frame strokes and duplicate Win32 Minimize/Maximize/Close buttons on modern custom-titlebar apps.
-3. **YouTube Fullscreen & `F11` Span Across Bezels**: Video fullscreen (`F` / `⛶`) and `F11` stretch across every Surround monitor right over the center monitor bezels.
-4. **Out-of-Process Window Managers Flash & Strip True `WS_MAXIMIZE`**: External `SetWinEventHook` resizers flash across all monitors for a frame and restore windows into floating rectangles instead of real `WS_MAXIMIZE` (breaking top-pixel browser tab clicks and leaving resize edges unlocked).
-5. **10px `WS_THICKFRAME` Seam Overhang**: Because DWM sees one continuous Surround surface, Windows 11's `8–10px` resize border spills onto the neighboring monitor when maximized.
+1. **Forced Single-Display Taskbar Bug**: Connecting an extra non-Surround monitor forces NVIDIA's `"Confine taskbar to single display"` lock on via `nvsmartmax64.dll` and refuses to let you uncheck it.
+2. **Maximizing Spans Across Every Monitor**: Clicking Maximize stretches windows across `3840px` / `5760px` instead of maximizing onto the single physical monitor you are working on.
+3. **10-Pixel Border Overhang Across Bezels**: Naive window-resizing scripts leak `8–10px` of `WS_THICKFRAME` border onto the adjacent monitor or draw duplicate titlebar buttons.
+4. **YouTube Fullscreen & `F11` Span All Monitors**: Browsers query `MonitorFromWindow` / `GetMonitorInfoW`, so fullscreen video stretches right across physical monitor bezels.
+5. **No Inner-Bezel Aero Snap & Bezel-Sliced Popups**: Windows cannot Aero-Snap at your center physical bezel (`x = 1920`), and new dialogs/installers spawn sliced right down the middle of two monitors.
 
-**SurroundSplit** fixes all five simultaneously using a zero-dependency native C++ (`x64` + `x86`) in-process hook with a live system tray menu.
+**SurroundSplit v2.0** fixes all five natively in **~250 KB of zero-dependency Win32 C++ (`x64` + `x86`)**.
 
-## Key Features
+---
 
-- **Permanently Spanned Taskbar**: Safely disables NVIDIA's legacy `nvsmartmax` binaries in `DriverStore` (and automatically re-applies after GPU driver updates at sign-in) while keeping `explorer.exe`'s taskbar untouched across the full Surround width.
-- **True Zero-Flash Single-Monitor `WS_MAXIMIZE`**: Subclasses `WndProc` (`SetWindowSubclass`) in-process to intercept `WM_GETMINMAXINFO` and `WM_WINDOWPOSCHANGING` before the Windows kernel moves or renders a single frame—preserving native `WS_MAXIMIZE`, the Restore (`❐`) button, locked edges, and top-edge tab clicking.
-- **Zero-Spill Bezel Seams**: Trims horizontal `WS_THICKFRAME` overhang to `0px` across monitor seams (`WM_NCCALCSIZE` compensation + `DWMWA_BORDER_COLOR = DWMWA_COLOR_NONE`), eliminating the `8–10px` border bleed onto adjacent monitors.
-- **Single-Monitor YouTube Fullscreen & `F11`**: Virtualizes `user32.dll` / `shcore.dll` monitor APIs (`EnumDisplayMonitors`, `GetMonitorInfoW/A`, `MonitorFromWindow/Rect/Point`, `GetSystemMetrics`, `GetDpiForMonitor`) inside GUI apps into independent virtual displays (`1x2` or `1x3` auto-detected) so Chromium, Firefox, Electron, and Win32 apps fullscreen cleanly onto one monitor.
-- **On-Demand Full-Surround Span (`Shift` & `Shift + F11`)**:
-  - **`Shift` + click Maximize (`□`)**: Maximizes across all Surround monitors.
-  - **`Shift` + click Fullscreen (`⛶`)**: Enters video/app fullscreen across all Surround monitors.
-  - **`Shift + F11`**: Enters spanned `F11` fullscreen, **or** toggles an already-fullscreen window (including YouTube `F` fullscreen) live between **1 monitor** and **all Surround monitors**.
-  - **`Ctrl + Alt + Left / Right`**: Hops floating, maximized, or fullscreen windows across Surround monitor columns.
-- **System Tray Menu & Live Hot-Reload**: Toggle any feature, switch `1x2`/`1x3` grid modes, exclude specific `.exe` games/sims, or detach cleanly on the fly without restarting open apps.
+## Key Features in v2.0
 
-## Quick Start
+- **Permanently Spanned Taskbar + Driver-Update Self-Heal**: Disables NVIDIA's buggy `nvsmartmax*.dll` / `nvsmartmaxapp*.exe` binaries in DriverStore so your Windows 10/11 taskbar spans cleanly across your Surround monitors—and automatically re-applies at sign-in after GPU driver updates.
+- **Native Win32 Settings Dashboard & Live Monitor Map**: Double-click the SurroundSplit tray icon (or run `Configure.bat`) to inspect a real-time GDI diagram of all connected displays, virtual Surround columns, taskbar health, and live toggles—no external runtimes or Notepad edits required.
+- **True Single-Monitor `WS_MAXIMIZE` with Zero Flash & Zero Bezel Spill**: Subclasses `WM_GETMINMAXINFO`, `WM_WINDOWPOSCHANGING`, and `WM_NCCALCSIZE` in-process so windows maximize instantaneously onto **one physical monitor** with native `❐` Restore state, top-edge tab clicking, zero `10px` border bleed across seams, and `1px` Auto-Hide Taskbar wake support.
+- **Single-Monitor YouTube Fullscreen & `F11`**: Virtualizes `user32.dll` and `shcore.dll` monitor APIs inside GUI apps (leaving `explorer.exe`'s desktop and taskbar untouched) so YouTube `⛶` and `F11` fill one physical monitor cleanly.
+- **Live Windows 11 Aero-Snap Preview & Inner-Bezel Mouse Drag-Snap**: Drag any window toward the **inner physical bezel seam** (`x = 1920`), outer monitor edges, top edge, or corners to see a rounded translucent cyan glass preview and snap pixel-flush (`DWMWA_EXTENDED_FRAME_BOUNDS`) to **Half-Monitor (`50%`)**, **Quarter-Monitor (`2×2`)**, or **Single-Monitor Maximize**. Hold `Shift` while dragging to park a window across a bezel without snapping.
+- **Auto-Center Bezel-Split Popups**: Automatically detects newly opened apps, installers, and dialogs that spawn straddling a physical monitor seam and glides them onto your cursor's physical monitor on first show.
+- **1×2, 1×3 & 1×4 Surround Grids + Bezel Compensation (`BezelGapPx`)**: Auto-detects dual, triple, and quad Surround layouts and supports NVIDIA Bezel-Corrected resolutions.
+- **Sign-Out Safe Pinned Hook + Zero-Restart Live Upgrades**: Pins hook modules (`GET_MODULE_HANDLE_EX_FLAG_PIN`) with late shutdown ordering (`0x100`) so Windows Sign-Out/Restart never faults, while `state.ini` hot-swaps upgraded DLLs into already-open apps without signing out.
+
+---
+
+## Keyboard & Mouse Shortcuts
+
+| Action | Shortcut / Gesture |
+| :--- | :--- |
+| **Maximize to 1 physical monitor** | Click **Maximize**, double-click titlebar, drag to top edge, or **`Ctrl + Alt + Up`** |
+| **Span Maximize across all Surround monitors** | Hold **`Shift` + click Maximize** (or press **`Win + Alt + S`**) |
+| **YouTube / Browser Fullscreen on 1 monitor** | Click **`⛶` Fullscreen** or press **`F11`** |
+| **Span Fullscreen across all Surround monitors** | Hold **`Shift` + click `⛶`**, press **`Shift + F11`**, or press **`Win + Alt + S`** |
+| **Live toggle active window 1-monitor ↔ all-monitor** | **`Win + Alt + S`** (Maximize & Fullscreen) or **`Shift + F11`** (Fullscreen) |
+| **Snap Left / Right Half of current physical monitor** | Drag to inner bezel / outer edge, or **`Ctrl + Alt + Shift + Left / Right`** *(press again to hop halves)* |
+| **Quarter-Tile (`2×2` corner) or Top / Bottom Half** | Drag to monitor/seam corner, or **`Ctrl + Alt + Shift + Up / Down`** |
+| **Restore snapped/maximized window (or Minimize)** | **`Ctrl + Alt + Down`** |
+| **Hop window to previous / next physical monitor** | **`Ctrl + Alt + Left`** / **`Ctrl + Alt + Right`** |
+| **Center window on current physical monitor** | **`Win + Alt + C`** |
+| **Pin / unpin Always-on-Top (cyan accent border)** | **`Win + Alt + T`** |
+| **Gather off-screen or bezel-stranded windows** | **`Win + Alt + Home`** (or **Gather Stranded** in Tray / Dashboard) |
+| **Open Settings Dashboard & Monitor Map** | **Double-click System Tray icon** (or right-click → **Settings Dashboard...**) |
+
+---
+
+## Quick Install
 
 ### Option A — Pre-Compiled Release ZIP (No Compiler Needed)
+1. Download **`SurroundSplit-Win64.zip`** from [**Releases**](https://github.com/phantomabid/SurroundSplit/releases/latest) and extract it.
+2. Right-click **`Install.bat`** → **Run as administrator** (or run `.\SurroundSplit.ps1 -Action Install` in elevated PowerShell).
 
-1. Download **`SurroundSplit-Win64.zip`** from **Releases** and extract it anywhere.
-2. Double-click **`Install.bat`** (or run `.\SurroundSplit.ps1 -Action Install` in PowerShell).
-3. Restart any already-open browser once so its display cache picks up the virtual monitor table.
-
-### Option B — Build & Install From Source
-
-Requires **Visual Studio 2019 / 2022 / 18** (or **Visual Studio Build Tools**) with the **Desktop development with C++** workload (x64 & x86 MSVC).
+### Option B — Build from Source Automatically
+If you have **Visual Studio 2019 / 2022 / 18** (with *Desktop development with C++* `x64` & `x86` tools), `SurroundSplit.ps1` auto-detects `cl.exe` and compiles all 4 native binaries (`SurroundSplit64.dll`, `SurroundSplitHost64.exe`, `SurroundSplit32.dll`, `SurroundSplitHost32.exe`):
 
 ```powershell
-# Clone this repository, then run:
+git clone https://github.com/phantomabid/SurroundSplit.git
 cd SurroundSplit
 .\SurroundSplit.ps1 -Action Install
 ```
 
-Running `.\SurroundSplit.ps1` with no arguments opens the interactive manager TUI.
+---
 
-## Configuration (`config.ini` & System Tray)
+## CLI & Management Commands
 
-Right-click the **SurroundSplit** icon in your Windows system tray (or run `Configure.bat` / `.\SurroundSplit.ps1 -Action Configure`) to toggle options live. Settings are stored at `%LOCALAPPDATA%\SurroundSplit\config.ini`:
+```powershell
+.\SurroundSplit.ps1 -Action Gui               # Open the native Win32 Settings Dashboard & Monitor Map
+.\SurroundSplit.ps1 -Action Status            # Check running PIDs, Scheduled Task & nvsmartmax status
+.\SurroundSplit.ps1 -Action Restart           # Reload binaries live
+.\SurroundSplit.ps1 -Action Stop              # Detach hooks cleanly
+.\SurroundSplit.ps1 -Action DisableNvSmartMax # Unlock spanned Surround taskbar only
+.\SurroundSplit.ps1 -Action RestoreNvSmartMax # Restore stock NVIDIA nvsmartmax DLLs
+.\SurroundSplit.ps1 -Action Uninstall         # Detach hooks, remove task & uninstall cleanly
+```
 
-| Key | Values | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `Enabled` | `0`, `1` | `1` | Master enable/pause toggle (double-click tray icon to toggle) |
-| `GridColumns` | `0`, `2`, `3` | `0` | `0` = Auto (`1x2` vs `1x3` by aspect ratio), `2` = Force `1x2`, `3` = Force `1x3` |
-| `MinSurroundWidth` | Pixels | `3000` | Minimum horizontal resolution treated as an NVIDIA Surround span |
-| `SplitMaximize` | `0`, `1` | `1` | Maximize windows to a single physical monitor (`WS_MAXIMIZE`) |
-| `SplitFullscreen` | `0`, `1` | `1` | Constrain YouTube fullscreen & `F11` to a single monitor |
-| `ZeroSpillBorders` | `0`, `1` | `1` | Remove `8–10px` horizontal seam overhang and 1px Win11 DWM border when maximized |
-| `SpanModifier` | `0..3` | `1` | Hold while clicking Maximize / Fullscreen to span Surround (`1=Shift`, `2=Ctrl`, `3=Alt`, `0=Off`) |
-| `SpanHotkeyModifiers` | Bitmask | `4` | Global fullscreen span toggle modifier (`1=Alt`, `2=Ctrl`, `4=Shift`, `8=Win`, `0=Off`) |
-| `SpanHotkeyVk` | VK code | `122` | Virtual-key code for span toggle (`122` = `VK_F11`) |
-| `MoveMonitorHotkeys` | `0`, `1` | `1` | Enable `Ctrl+Alt+Left` / `Ctrl+Alt+Right` to move windows across Surround columns |
-| `TrayIcon` | `0`, `1` | `1` | Show system tray icon (`0` for headless background daemon) |
-| `AutoPatchNvSmartMax` | `0`, `1` | `1` | Automatically re-disable `nvsmartmax` at sign-in after NVIDIA driver updates |
-| `ExcludedProcesses` | CSV `.exe` | *(empty)* | Processes that always see full Surround resolution (e.g. `acs.exe,FlightSimulator.exe`) |
-
-## CLI Reference (`SurroundSplit.ps1`)
-
-| Command | Action |
-| :--- | :--- |
-| `.\SurroundSplit.ps1` | Open interactive manager menu |
-| `.\SurroundSplit.ps1 -Action Install` | Disable `nvsmartmax`, build/install `x64`+`x86` hooks, register logon task, and start |
-| `.\SurroundSplit.ps1 -Action Install -SkipNvSmartMaxPatch` | Install SurroundSplit without modifying NVIDIA `DriverStore` files |
-| `.\SurroundSplit.ps1 -Action Configure` | Open interactive `config.ini` editor and hot-reload live |
-| `.\SurroundSplit.ps1 -Action Status` | Print running process IDs, task state, `nvsmartmax` status, and active config |
-| `.\SurroundSplit.ps1 -Action Restart` | Cleanly detach and reload hooks across all open windows |
-| `.\SurroundSplit.ps1 -Action DisableNvSmartMax` | Disable NVIDIA `nvsmartmax*.dll` / `*.exe` (`-> *.bak`) to unlock spanned taskbar |
-| `.\SurroundSplit.ps1 -Action RestoreNvSmartMax` | Restore stock NVIDIA `nvsmartmax` binaries |
-| `.\SurroundSplit.ps1 -Action BuildOnly` | Compile `x64` and `x86` binaries into `.in\` without installing |
-| `.\SurroundSplit.ps1 -Action Uninstall -RestoreNvSmartMaxOnUninstall` | Unhook live windows, remove scheduled task & files, and restore stock `nvsmartmax` |
-
-## Safety & Anti-Cheat Compatibility
-
-SurroundSplit automatically skips Windows core/shell/overlay processes (`dwm.exe`, `csrss.exe`, `SnippingTool.exe`, `ScreenClippingHost.exe`, `NVIDIA Overlay.exe`, `aster.exe`, Wallpaper Engine) as well as kernel/user anti-cheat launchers (`EasyAntiCheat`, `BattlEye`, `Vanguard`), and cleanly unpatches IAT entries and window subclasses whenever exited or updated.
+## Anti-Cheat & Game Safety
+SurroundSplit only hooks standard Win32 user-mode window messages (`WH_CALLWNDPROC`) and display-info APIs—it never touches DirectX/Vulkan/OpenGL swapchains or kernel drivers. Protected titles and launchers (`EasyAntiCheat`, `BattlEye`, `Vanguard`, `dwm.exe`, `svchost.exe`, `ctfmon.exe`, `aster.exe`, etc.) are automatically bypassed, and you can add full-Surround sim-racing or flight-sim `.exe` names under **Excluded Apps** in the Settings Dashboard.
 
 ## License
-
-Released under the MIT License. See `LICENSE` for details.
+MIT License.
