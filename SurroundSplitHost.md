@@ -55,7 +55,8 @@ enum TrayMenuId {
     IDM_TOGGLE_ZEROSPILL = 1004,
     IDM_TOGGLE_MOVEKEYS  = 1005,
     IDM_TOGGLE_SNAPKEYS  = 1006,
-    IDM_TOGGLE_BEZELSPAWN= 1008,
+    IDM_TOGGLE_BEZELSPAWN  = 1008,
+    IDM_TOGGLE_FASTTASKBAR = 1009,
     IDM_GRID_AUTO        = 1010,
     IDM_GRID_2           = 1011,
     IDM_GRID_3           = 1012,
@@ -79,6 +80,7 @@ enum GuiCtrlId {
     IDC_CHK_SPLITFS      = 2003,
     IDC_CHK_ZEROSPILL    = 2004,
     IDC_CHK_BEZELSPAWN   = 2005,
+    IDC_CHK_FASTTASKBAR  = 2006,
     IDC_CHK_MOVEKEYS     = 2007,
     IDC_CHK_SNAPKEYS     = 2008,
     IDC_CHK_TRAYICON     = 2009,
@@ -130,6 +132,7 @@ struct HostConfig {
     bool    splitFullscreen;
     bool    zeroSpillBorders;
     bool    autoFixBezelSpawns;
+    bool    fastTaskbar;
     int     spanModifier;
     int     spanHotkeyModifiers;
     int     spanHotkeyVk;
@@ -140,9 +143,14 @@ struct HostConfig {
     wchar_t excludedProcesses[1024];
 };
 
-static HostConfig       g_hcfg = { true, 0, 3000, 0, true, true, true, true, 1, MOD_SHIFT, VK_F11, true, true, true, true, {0} };
-static wchar_t          g_dirPath[MAX_PATH] = { 0 };
-static wchar_t          g_iniPath[MAX_PATH] = { 0 };
+enum HostTimerId {
+    TIMER_TASKBAR_WAKE = 1
+};
+
+static HostConfig       g_hcfg = { true, 0, 3000, 0, true, true, true, true, true, 1, MOD_SHIFT, VK_F11, true, true, true, true, {0} };
+static wchar_t          g_dirPath[MAX_PATH]       = { 0 };
+static wchar_t          g_iniPath[MAX_PATH]       = { 0 };
+static wchar_t          g_backupIniPath[MAX_PATH] = { 0 };
 static HANDLE           g_hQuitEvent        = NULL;
 static HWND             g_hTrayWnd          = NULL;
 static HWND             g_hSettingsWnd      = NULL;
@@ -193,6 +201,7 @@ static void LoadHostConfig() {
     g_hcfg.splitFullscreen     = GetPrivateProfileIntW(L"General", L"SplitFullscreen", 1, g_iniPath) != 0;
     g_hcfg.zeroSpillBorders    = GetPrivateProfileIntW(L"General", L"ZeroSpillBorders", 1, g_iniPath) != 0;
     g_hcfg.autoFixBezelSpawns  = GetPrivateProfileIntW(L"General", L"AutoFixBezelSpawns", 1, g_iniPath) != 0;
+    g_hcfg.fastTaskbar         = GetPrivateProfileIntW(L"General", L"FastTaskbar", 1, g_iniPath) != 0;
     g_hcfg.spanModifier        = GetPrivateProfileIntW(L"General", L"SpanModifier", 1, g_iniPath);
     g_hcfg.spanHotkeyModifiers = GetPrivateProfileIntW(L"General", L"SpanHotkeyModifiers", MOD_SHIFT, g_iniPath);
     g_hcfg.spanHotkeyVk        = GetPrivateProfileIntW(L"General", L"SpanHotkeyVk", VK_F11, g_iniPath);
@@ -241,8 +250,8 @@ static void UpdateTrayIcon() {
     if (!g_hTrayWnd) return;
     if (g_hcfg.trayIcon) {
         wcscpy_s(g_nid.szTip, g_hcfg.enabled
-            ? L"SurroundSplit v2.3.0 (Active - Double-click for Settings)"
-            : L"SurroundSplit v2.3.0 (Paused - Double-click for Settings)");
+            ? L"SurroundSplit v2.4.0 (Active - Double-click for Settings)"
+            : L"SurroundSplit v2.4.0 (Paused - Double-click for Settings)");
         if (!g_trayAdded) {
             g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &g_nid) == TRUE);
         } else {
@@ -256,9 +265,11 @@ static void UpdateTrayIcon() {
 
 static void PopulateSettingsControls();
 static bool IsNvSmartMaxDllPresent();
+static void SyncFastTaskbarResponsiveness();
 
 static void ReloadAndBroadcast() {
     LoadHostConfig();
+    SyncFastTaskbarResponsiveness();
     ApplyHotkeys();
     UpdateTrayIcon();
     if (g_hSettingsWnd && IsWindow(g_hSettingsWnd)) {
@@ -935,6 +946,264 @@ static void HandleGatherWindowsHotkey() {
     EnumWindows(GatherWindowsEnumProc, (LPARAM)&ctx);
 }
 
+// --- Instant Responsive Auto-Hide Taskbar Engine (Zero Hover Delay, Anti-Buried Wake & No Slide Lag) ---
+static DWORD g_lastAutoHideCheckTick = 0;
+static bool  g_cachedOsAutoHideOn    = false;
+static bool  g_wasAtTaskbarEdge      = false;
+static HWND  g_lastWokenTray         = NULL;
+
+static void WriteBackupInt(const wchar_t* key, int val) {
+    if (!g_backupIniPath[0]) return;
+    wchar_t buf[32];
+    _itow_s(val, buf, 10);
+    WritePrivateProfileStringW(L"SavedOsTaskbar", key, buf, g_backupIniPath);
+}
+
+static void BroadcastTraySettingsChange() {
+    DWORD_PTR res = 0;
+    SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"TraySettings",
+                        SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 80, &res);
+}
+
+static void ApplyOrRestoreOsTaskbarDelays(bool wantFast) {
+    if (!g_backupIniPath[0]) return;
+    int backedUp = GetPrivateProfileIntW(L"SavedOsTaskbar", L"BackedUp", 0, g_backupIniPath);
+
+    if (wantFast) {
+        if (backedUp == 0) {
+            DWORD origHover = 400;
+            SystemParametersInfoW(0x0066 /* SPI_GETMOUSEHOVERTIME */, 0, &origHover, 0);
+
+            int hasAnim = 0, origAnim = 1;
+            int hasExt  = 0, origExt  = 400;
+            HKEY hKey = NULL;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+                DWORD val = 0, cb = sizeof(val), type = 0;
+                if (RegQueryValueExW(hKey, L"TaskbarAnimations", NULL, &type, (LPBYTE)&val, &cb) == ERROR_SUCCESS && type == REG_DWORD) {
+                    hasAnim  = 1;
+                    origAnim = (int)val;
+                }
+                cb = sizeof(val); type = 0;
+                if (RegQueryValueExW(hKey, L"ExtendedUIHoverTime", NULL, &type, (LPBYTE)&val, &cb) == ERROR_SUCCESS && type == REG_DWORD) {
+                    hasExt  = 1;
+                    origExt = (int)val;
+                }
+                RegCloseKey(hKey);
+            }
+
+            WriteBackupInt(L"OrigMouseHoverTime",         (int)origHover);
+            WriteBackupInt(L"HasOrigTaskbarAnimations",   hasAnim);
+            WriteBackupInt(L"OrigTaskbarAnimations",      origAnim);
+            WriteBackupInt(L"HasOrigExtendedUIHoverTime", hasExt);
+            WriteBackupInt(L"OrigExtendedUIHoverTime",    origExt);
+            WriteBackupInt(L"BackedUp",                   1);
+        }
+
+        bool changed = false;
+        DWORD curHover = 400;
+        if (SystemParametersInfoW(0x0066 /* SPI_GETMOUSEHOVERTIME */, 0, &curHover, 0) && curHover != 20) {
+            SystemParametersInfoW(0x0067 /* SPI_SETMOUSEHOVERTIME */, 20, NULL, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+            changed = true;
+        }
+
+        HKEY hKey = NULL;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                            0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
+            DWORD curVal = 999, cb = sizeof(curVal), zero = 0, one = 1;
+            if (RegQueryValueExW(hKey, L"TaskbarAnimations", NULL, NULL, (LPBYTE)&curVal, &cb) != ERROR_SUCCESS || curVal != 0) {
+                RegSetValueExW(hKey, L"TaskbarAnimations", 0, REG_DWORD, (const BYTE*)&zero, sizeof(zero));
+                changed = true;
+            }
+            cb = sizeof(curVal);
+            if (RegQueryValueExW(hKey, L"ExtendedUIHoverTime", NULL, NULL, (LPBYTE)&curVal, &cb) != ERROR_SUCCESS || curVal != 1) {
+                RegSetValueExW(hKey, L"ExtendedUIHoverTime", 0, REG_DWORD, (const BYTE*)&one, sizeof(one));
+                changed = true;
+            }
+            RegCloseKey(hKey);
+        }
+        if (changed) {
+            BroadcastTraySettingsChange();
+        }
+    } else if (backedUp != 0) {
+        int origHover = GetPrivateProfileIntW(L"SavedOsTaskbar", L"OrigMouseHoverTime", 400, g_backupIniPath);
+        int hasAnim   = GetPrivateProfileIntW(L"SavedOsTaskbar", L"HasOrigTaskbarAnimations", 1, g_backupIniPath);
+        int origAnim  = GetPrivateProfileIntW(L"SavedOsTaskbar", L"OrigTaskbarAnimations", 1, g_backupIniPath);
+        int hasExt    = GetPrivateProfileIntW(L"SavedOsTaskbar", L"HasOrigExtendedUIHoverTime", 0, g_backupIniPath);
+        int origExt   = GetPrivateProfileIntW(L"SavedOsTaskbar", L"OrigExtendedUIHoverTime", 400, g_backupIniPath);
+
+        if (origHover < 10 || origHover > 5000) origHover = 400;
+        SystemParametersInfoW(0x0067 /* SPI_SETMOUSEHOVERTIME */, (UINT)origHover, NULL, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
+
+        HKEY hKey = NULL;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced", 0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+            if (hasAnim) {
+                DWORD v = (DWORD)origAnim;
+                RegSetValueExW(hKey, L"TaskbarAnimations", 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+            } else {
+                RegDeleteValueW(hKey, L"TaskbarAnimations");
+            }
+            if (hasExt) {
+                DWORD v = (DWORD)origExt;
+                RegSetValueExW(hKey, L"ExtendedUIHoverTime", 0, REG_DWORD, (const BYTE*)&v, sizeof(v));
+            } else {
+                RegDeleteValueW(hKey, L"ExtendedUIHoverTime");
+            }
+            RegCloseKey(hKey);
+        }
+        WriteBackupInt(L"BackedUp", 0);
+        BroadcastTraySettingsChange();
+    }
+}
+
+static void SyncFastTaskbarResponsiveness() {
+    bool active = (g_hcfg.enabled && g_hcfg.fastTaskbar);
+    ApplyOrRestoreOsTaskbarDelays(active);
+    if (g_hTrayWnd) {
+        if (active) {
+            SetTimer(g_hTrayWnd, TIMER_TASKBAR_WAKE, 25, NULL);
+        } else {
+            KillTimer(g_hTrayWnd, TIMER_TASKBAR_WAKE);
+            g_wasAtTaskbarEdge = false;
+            g_lastWokenTray    = NULL;
+        }
+    }
+}
+
+static HWND FindTaskbarForMonitor(HMONITOR hTargetMon) {
+    if (!hTargetMon) return NULL;
+    HWND hPrim = FindWindowW(L"Shell_TrayWnd", NULL);
+    if (hPrim && MonitorFromWindow(hPrim, MONITOR_DEFAULTTONEAREST) == hTargetMon) {
+        return hPrim;
+    }
+    HWND hSec = NULL;
+    while ((hSec = FindWindowExW(NULL, hSec, L"Shell_SecondaryTrayWnd", NULL)) != NULL) {
+        if (MonitorFromWindow(hSec, MONITOR_DEFAULTTONEAREST) == hTargetMon) {
+            return hSec;
+        }
+    }
+    return NULL;
+}
+
+static bool IsTrueFullscreenCoveringMonitor(HMONITOR hMon, const RECT& monRc, HWND hTray) {
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == hTray || fg == g_hTrayWnd || fg == g_hSettingsWnd) return false;
+    HWND root = GetAncestor(fg, GA_ROOT);
+    if (root) fg = root;
+    LONG style = GetWindowLongW(fg, GWL_STYLE);
+    if (style & (WS_MAXIMIZE | WS_MINIMIZE)) return false;
+
+    wchar_t cls[64];
+    cls[0] = L'\0';
+    if (GetClassNameW(fg, cls, 64) > 0) {
+        if (_wcsicmp(cls, L"Progman") == 0 || _wcsicmp(cls, L"WorkerW") == 0 ||
+            _wcsicmp(cls, L"Shell_TrayWnd") == 0 || _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+            _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+            _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0) {
+            return false;
+        }
+    }
+    if (MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != hMon) return false;
+    RECT rc;
+    if (!GetWindowRect(fg, &rc)) return false;
+    // True borderless/exclusive fullscreen covers the entire monitor without WS_MAXIMIZE or caption frame
+    if ((style & WS_CAPTION) == WS_CAPTION) return false;
+    return (rc.left <= monRc.left && rc.top <= monRc.top && rc.right >= monRc.right && rc.bottom >= monRc.bottom);
+}
+
+static void StepFastTaskbarEdgeWake() {
+    if (!g_hcfg.enabled || !g_hcfg.fastTaskbar) return;
+
+    DWORD now = GetTickCount();
+    if (g_lastAutoHideCheckTick == 0 || (now - g_lastAutoHideCheckTick) > 1500) {
+        g_lastAutoHideCheckTick = now;
+        APPBARDATA abd;
+        ZeroMemory(&abd, sizeof(abd));
+        abd.cbSize = sizeof(abd);
+        g_cachedOsAutoHideOn = ((SHAppBarMessage(ABM_GETSTATE, &abd) & ABS_AUTOHIDE) != 0);
+    }
+    if (!g_cachedOsAutoHideOn) return;
+
+    // Never wake while dragging, clicking, or resizing
+    if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) {
+        return;
+    }
+
+    POINT pt;
+    if (!GetCursorPos(&pt)) return;
+    HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
+    if (!hMon) return;
+
+    MONITORINFO mi;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(hMon, &mi)) return;
+
+    HWND hTray = FindTaskbarForMonitor(hMon);
+    if (!hTray) return;
+
+    RECT tr;
+    if (!GetWindowRect(hTray, &tr)) return;
+
+    // Determine docked edge (0 = bottom, 1 = top, 2 = left, 3 = right)
+    int trayW = tr.right - tr.left;
+    int trayH = tr.bottom - tr.top;
+    int monW  = mi.rcMonitor.right - mi.rcMonitor.left;
+    int monH  = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    int edge  = 0;
+    if (trayW >= trayH) {
+        int midY = (tr.top + tr.bottom) / 2;
+        edge = (midY < mi.rcMonitor.top + monH / 2) ? 1 : 0;
+    } else {
+        int midX = (tr.left + tr.right) / 2;
+        edge = (midX < mi.rcMonitor.left + monW / 2) ? 2 : 3;
+    }
+
+    bool atWakeEdge = false;
+    bool farFromBar = false;
+    const LONG kWakePx  = 3;
+    const LONG kResetPx = 60;
+    switch (edge) {
+        case 0: // Bottom
+            atWakeEdge = (pt.y >= mi.rcMonitor.bottom - kWakePx && pt.y <= mi.rcMonitor.bottom);
+            farFromBar = (pt.y <  mi.rcMonitor.bottom - kResetPx);
+            break;
+        case 1: // Top
+            atWakeEdge = (pt.y >= mi.rcMonitor.top && pt.y <= mi.rcMonitor.top + kWakePx);
+            farFromBar = (pt.y >  mi.rcMonitor.top + kResetPx);
+            break;
+        case 2: // Left
+            atWakeEdge = (pt.x >= mi.rcMonitor.left && pt.x <= mi.rcMonitor.left + kWakePx);
+            farFromBar = (pt.x >  mi.rcMonitor.left + kResetPx);
+            break;
+        case 3: // Right
+            atWakeEdge = (pt.x >= mi.rcMonitor.right - kWakePx && pt.x <= mi.rcMonitor.right);
+            farFromBar = (pt.x <  mi.rcMonitor.right - kResetPx);
+            break;
+    }
+
+    if (farFromBar || hTray != g_lastWokenTray) {
+        if (farFromBar) g_wasAtTaskbarEdge = false;
+    }
+
+    if (atWakeEdge && (!g_wasAtTaskbarEdge || hTray != g_lastWokenTray)) {
+        if (IsTrueFullscreenCoveringMonitor(hMon, mi.rcMonitor, hTray)) return;
+
+        g_wasAtTaskbarEdge = true;
+        g_lastWokenTray    = hTray;
+
+        // Fix Windows 11 25H2/26H2 DWM Z-order bug where maximized windows bury the taskbar's 2px ScreenEdgeStroke trigger
+        HWND hHit = WindowFromPoint(pt);
+        HWND hHitRoot = hHit ? GetAncestor(hHit, GA_ROOT) : NULL;
+        if (hHitRoot != hTray) {
+            SetWindowPos(hTray, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+        }
+
+        // Fire internal TrayUI unhide timer (kTrayUITimerUnhide = 3) immediately on 0ms arrival
+        PostMessageW(hTray, WM_TIMER, 3, 0);
+    }
+}
+
 // --- Native Win32 Settings Dashboard & Live Monitor Map ---
 struct MonEntry {
     RECT rc;
@@ -1027,7 +1296,7 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box, UINT dpi) {
     HGDIOBJ oldFont = SelectObject(hdc, g_hFontBold);
     SetTextColor(hdc, RGB(240, 246, 255));
     RECT titleRc = { box.left + ScalePx(22, dpi), box.top + ScalePx(12, dpi), box.right - ScalePx(290, dpi), box.top + ScalePx(36, dpi) };
-    DrawTextW(hdc, L"SurroundSplit v2.3.0 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(hdc, L"SurroundSplit v2.4.0 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     bool nvBugActive = g_nvBugActive;
     RECT pillRc = { box.right - ScalePx(276, dpi), box.top + ScalePx(11, dpi), box.right - ScalePx(22, dpi), box.top + ScalePx(35, dpi) };
@@ -1127,8 +1396,9 @@ static void PopulateSettingsControls() {
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_SPLITMAX,   BM_SETCHECK, g_hcfg.splitMaximize       ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_SPLITFS,    BM_SETCHECK, g_hcfg.splitFullscreen     ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_ZEROSPILL,  BM_SETCHECK, g_hcfg.zeroSpillBorders    ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_BEZELSPAWN, BM_SETCHECK, g_hcfg.autoFixBezelSpawns  ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_MOVEKEYS,   BM_SETCHECK, g_hcfg.moveMonitorHotkeys  ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_BEZELSPAWN,  BM_SETCHECK, g_hcfg.autoFixBezelSpawns  ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_FASTTASKBAR, BM_SETCHECK, g_hcfg.fastTaskbar         ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_MOVEKEYS,    BM_SETCHECK, g_hcfg.moveMonitorHotkeys  ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_SNAPKEYS,   BM_SETCHECK, g_hcfg.snapHotkeys         ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_TRAYICON,   BM_SETCHECK, g_hcfg.trayIcon            ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_AUTONV,     BM_SETCHECK, g_hcfg.autoPatchNvSmartMax ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1153,8 +1423,9 @@ static void SaveSettingsFromControls() {
     WriteIniInt(L"SplitMaximize",       SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_SPLITMAX,   BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
     WriteIniInt(L"SplitFullscreen",     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_SPLITFS,    BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
     WriteIniInt(L"ZeroSpillBorders",    SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_ZEROSPILL,  BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
-    WriteIniInt(L"AutoFixBezelSpawns",  SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_BEZELSPAWN, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
-    WriteIniInt(L"MoveMonitorHotkeys",  SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_MOVEKEYS,   BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
+    WriteIniInt(L"AutoFixBezelSpawns",  SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_BEZELSPAWN,  BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
+    WriteIniInt(L"FastTaskbar",         SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_FASTTASKBAR, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
+    WriteIniInt(L"MoveMonitorHotkeys",  SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_MOVEKEYS,    BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
     WriteIniInt(L"SnapHotkeys",         SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_SNAPKEYS,   BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
     WriteIniInt(L"TrayIcon",            SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_TRAYICON,   BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
     WriteIniInt(L"AutoPatchNvSmartMax", SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_AUTONV,     BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
@@ -1219,15 +1490,16 @@ static void RebuildUiFontsAndLayout(HWND hwnd, UINT dpi) {
 
     struct CtrlBox { int id; int x, y, w, h; };
     CtrlBox boxes[] = {
-        { IDC_CHK_ENABLED,    xL, y + stepY * 0, fullW, rowH },
-        { IDC_CHK_SPLITMAX,   xL, y + stepY * 1, fullW, rowH },
-        { IDC_CHK_SPLITFS,    xL, y + stepY * 2, fullW, rowH },
-        { IDC_CHK_ZEROSPILL,  xL, y + stepY * 3, fullW, rowH },
-        { IDC_CHK_BEZELSPAWN, xL, y + stepY * 4, fullW, rowH },
-        { IDC_CHK_MOVEKEYS,   xL, y + stepY * 5, fullW, rowH },
-        { IDC_CHK_SNAPKEYS,   xL, y + stepY * 6, fullW, rowH },
-        { IDC_CHK_TRAYICON,   xL,                y + stepY * 7, ScalePx(325, dpi), rowH },
-        { IDC_CHK_AUTONV,     ScalePx(360, dpi), y + stepY * 7, ScalePx(338, dpi), rowH }
+        { IDC_CHK_ENABLED,     xL, y + stepY * 0, fullW, rowH },
+        { IDC_CHK_SPLITMAX,    xL, y + stepY * 1, fullW, rowH },
+        { IDC_CHK_SPLITFS,     xL, y + stepY * 2, fullW, rowH },
+        { IDC_CHK_ZEROSPILL,   xL, y + stepY * 3, fullW, rowH },
+        { IDC_CHK_BEZELSPAWN,  xL, y + stepY * 4, fullW, rowH },
+        { IDC_CHK_FASTTASKBAR, xL, y + stepY * 5, fullW, rowH },
+        { IDC_CHK_MOVEKEYS,    xL, y + stepY * 6, fullW, rowH },
+        { IDC_CHK_SNAPKEYS,    xL, y + stepY * 7, fullW, rowH },
+        { IDC_CHK_TRAYICON,    xL,                y + stepY * 8, ScalePx(325, dpi), rowH },
+        { IDC_CHK_AUTONV,      ScalePx(360, dpi), y + stepY * 8, ScalePx(338, dpi), rowH }
     };
     for (size_t i = 0; i < sizeof(boxes) / sizeof(boxes[0]); ++i) {
         HWND c = GetDlgItem(hwnd, boxes[i].id);
@@ -1236,7 +1508,7 @@ static void RebuildUiFontsAndLayout(HWND hwnd, UINT dpi) {
             SetWindowPos(c, NULL, boxes[i].x, boxes[i].y, boxes[i].w, boxes[i].h, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
-    y += stepY * 7 + ScalePx(33, dpi);
+    y += stepY * 8 + ScalePx(33, dpi);
 
     CtrlBox tail[] = {
         { IDC_LBL_GRID,     xL,                y + ScalePx(4, dpi), ScalePx(168, dpi), ScalePx(22, dpi) },
@@ -1274,6 +1546,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         AddChildCtrl(hwnd, L"BUTTON", L"Single-Monitor Fullscreen && F11 (YouTube, browsers && apps)",           BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_SPLITFS);
         AddChildCtrl(hwnd, L"BUTTON", L"Zero-Spill Seamless Borders (Eliminate 10px bezel overhang)",            BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_ZEROSPILL);
         AddChildCtrl(hwnd, L"BUTTON", L"Auto-Center Popups && New Apps Spawning Across Bezel Seams",             BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_BEZELSPAWN);
+        AddChildCtrl(hwnd, L"BUTTON", L"Instant Auto-Hide Taskbar (Remove Hover Delay, Slide Lag && Buried Z-Order)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_FASTTASKBAR);
         AddChildCtrl(hwnd, L"BUTTON", L"Monitor Hop && Power Hotkeys (Ctrl+Alt+L/R, Win+Alt+S/C/T/Home)",        BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_MOVEKEYS);
         AddChildCtrl(hwnd, L"BUTTON", L"Per-Monitor Half && Quarter Tiling Hotkeys (Ctrl+Alt+Up/Dn && +Shift)",  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_SNAPKEYS);
         AddChildCtrl(hwnd, L"BUTTON", L"Show SurroundSplit Icon in System Tray",                                 BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_TRAYICON);
@@ -1372,7 +1645,7 @@ static void OpenSettingsWindow() {
         RegisterClassExW(&wc);
 
         UINT dpi = GetUiDpiForHwnd(NULL);
-        RECT wr = { 0, 0, ScalePx(720, dpi), ScalePx(553, dpi) };
+        RECT wr = { 0, 0, ScalePx(720, dpi), ScalePx(579, dpi) };
         DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         AdjustWindowRect(&wr, style, FALSE);
         int winW = wr.right - wr.left;
@@ -1398,7 +1671,7 @@ static void OpenSettingsWindow() {
 
         g_hSettingsWnd = CreateWindowExW(
             0, L"SurroundSplitSettingsWnd",
-            L"SurroundSplit v2.3.0 \u2014 Settings & Multi-Monitor Dashboard",
+            L"SurroundSplit v2.4.0 \u2014 Settings & Multi-Monitor Dashboard",
             style, startX, startY, winW, winH,
             NULL, NULL, hInst, NULL);
     }
@@ -1422,7 +1695,8 @@ static void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.splitMaximize ? MF_CHECKED : 0),      IDM_TOGGLE_MAX,        L"Single-Monitor Maximize");
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.splitFullscreen ? MF_CHECKED : 0),    IDM_TOGGLE_FS,         L"Single-Monitor Fullscreen && F11");
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.zeroSpillBorders ? MF_CHECKED : 0),   IDM_TOGGLE_ZEROSPILL,  L"Zero-Spill Seamless Borders");
-    AppendMenuW(hMenu, MF_STRING | (g_hcfg.autoFixBezelSpawns ? MF_CHECKED : 0), IDM_TOGGLE_BEZELSPAWN, L"Auto-Center Bezel-Split Popups");
+    AppendMenuW(hMenu, MF_STRING | (g_hcfg.autoFixBezelSpawns ? MF_CHECKED : 0), IDM_TOGGLE_BEZELSPAWN,  L"Auto-Center Bezel-Split Popups");
+    AppendMenuW(hMenu, MF_STRING | (g_hcfg.fastTaskbar ? MF_CHECKED : 0),        IDM_TOGGLE_FASTTASKBAR, L"Instant Auto-Hide Taskbar (Zero Delay)");
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.moveMonitorHotkeys ? MF_CHECKED : 0), IDM_TOGGLE_MOVEKEYS,   L"Monitor Hop && Power Hotkeys");
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.snapHotkeys ? MF_CHECKED : 0),        IDM_TOGGLE_SNAPKEYS,   L"Half && Quarter Tiling Hotkeys");
 
@@ -1465,6 +1739,10 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
         UpdateTrayIcon();
         return 0;
     }
+    if (uMsg == WM_TIMER && wParam == TIMER_TASKBAR_WAKE) {
+        StepFastTaskbarEdgeWake();
+        return 0;
+    }
     if (g_msgOpenGui != 0 && uMsg == g_msgOpenGui) {
         OpenSettingsWindow();
         return 0;
@@ -1484,7 +1762,8 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             case IDM_TOGGLE_MAX:        WriteIniInt(L"SplitMaximize",      g_hcfg.splitMaximize ? 0 : 1);      ReloadAndBroadcast(); break;
             case IDM_TOGGLE_FS:         WriteIniInt(L"SplitFullscreen",    g_hcfg.splitFullscreen ? 0 : 1);    ReloadAndBroadcast(); break;
             case IDM_TOGGLE_ZEROSPILL:  WriteIniInt(L"ZeroSpillBorders",   g_hcfg.zeroSpillBorders ? 0 : 1);   ReloadAndBroadcast(); break;
-            case IDM_TOGGLE_BEZELSPAWN: WriteIniInt(L"AutoFixBezelSpawns", g_hcfg.autoFixBezelSpawns ? 0 : 1); ReloadAndBroadcast(); break;
+            case IDM_TOGGLE_BEZELSPAWN:  WriteIniInt(L"AutoFixBezelSpawns", g_hcfg.autoFixBezelSpawns ? 0 : 1); ReloadAndBroadcast(); break;
+            case IDM_TOGGLE_FASTTASKBAR: WriteIniInt(L"FastTaskbar",        g_hcfg.fastTaskbar ? 0 : 1);        ReloadAndBroadcast(); break;
             case IDM_TOGGLE_MOVEKEYS:   WriteIniInt(L"MoveMonitorHotkeys", g_hcfg.moveMonitorHotkeys ? 0 : 1); ReloadAndBroadcast(); break;
             case IDM_TOGGLE_SNAPKEYS:   WriteIniInt(L"SnapHotkeys",        g_hcfg.snapHotkeys ? 0 : 1);        ReloadAndBroadcast(); break;
             case IDM_GRID_AUTO:         WriteIniInt(L"GridColumns", 0); ReloadAndBroadcast(); break;
@@ -1638,6 +1917,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     wcscpy_s(g_dirPath, dirPath);
     wcscpy_s(g_iniPath, dirPath);
     wcscat_s(g_iniPath, L"config.ini");
+    wcscpy_s(g_backupIniPath, dirPath);
+    wcscat_s(g_backupIniPath, L"taskbar_backup.ini");
     g_msgReload         = RegisterWindowMessageW(L"SurroundSplit_ReloadMsg");
     g_msgOpenGui        = msgOpenGui;
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
@@ -1655,6 +1936,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     g_hTrayWnd = CreateWindowExW(0, L"SurroundSplitTrayWnd", L"SurroundSplit", 0, 0, 0, 0, 0, NULL, NULL, hInst, NULL);
     AllowUipiMessage(g_hTrayWnd, g_msgOpenGui);
+    SyncFastTaskbarResponsiveness();
 
     HICON hTrayIcon = ExtractIconW(hInst, L"imageres.dll", 109);
     bool ownTrayIcon = (hTrayIcon != NULL && hTrayIcon != (HICON)1);
@@ -1750,6 +2032,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         g_trayAdded = false;
     }
+    if (g_hTrayWnd) KillTimer(g_hTrayWnd, TIMER_TASKBAR_WAKE);
     if (g_hSettingsWnd) DestroyWindow(g_hSettingsWnd);
     if (g_hTrayWnd)     DestroyWindow(g_hTrayWnd);
     if (g_hFontUi)      DeleteObject(g_hFontUi);
