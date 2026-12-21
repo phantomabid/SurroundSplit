@@ -152,6 +152,7 @@ struct HostConfig {
     bool    zeroSpillBorders;
     bool    autoFixBezelSpawns;
     bool    fastTaskbar;
+    int     taskbarAnimMs;
     int     spanModifier;
     int     spanHotkeyModifiers;
     int     spanHotkeyVk;
