@@ -222,8 +222,8 @@ static void UpdateTrayIcon() {
     if (!g_hTrayWnd) return;
     if (g_hcfg.trayIcon) {
         wcscpy_s(g_nid.szTip, g_hcfg.enabled
-            ? L"SurroundSplit v2.0.1 (Active - Double-click for Settings)"
-            : L"SurroundSplit v2.0.1 (Paused - Double-click for Settings)");
+            ? L"SurroundSplit v2.0.2 (Active - Double-click for Settings)"
+            : L"SurroundSplit v2.0.2 (Paused - Double-click for Settings)");
         if (!g_trayAdded) {
             g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &g_nid) == TRUE);
         } else {
@@ -471,9 +471,9 @@ static void HandleUniversalSpanToggle() {
             GetHostExtendedMargins(fg, padL, padT, padR, padB);
             SetWindowPos(
                 fg, NULL,
-                full.rcWork.left - padL,
+                (g_hcfg.zeroSpillBorders ? full.rcWork.left : (full.rcWork.left - padL)),
                 full.rcWork.top - padB,
-                (full.rcWork.right - full.rcWork.left) + padL + padR,
+                (g_hcfg.zeroSpillBorders ? (full.rcWork.right - full.rcWork.left) : ((full.rcWork.right - full.rcWork.left) + padL + padR)),
                 (full.rcWork.bottom - full.rcWork.top) + padB * 2,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
@@ -962,7 +962,7 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box, UINT dpi) {
     HGDIOBJ oldFont = SelectObject(hdc, g_hFontBold);
     SetTextColor(hdc, RGB(240, 246, 255));
     RECT titleRc = { box.left + ScalePx(22, dpi), box.top + ScalePx(12, dpi), box.right - ScalePx(290, dpi), box.top + ScalePx(36, dpi) };
-    DrawTextW(hdc, L"SurroundSplit v2.0.1 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(hdc, L"SurroundSplit v2.0.2 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     bool nvBugActive = IsNvSmartMaxDllPresent();
     RECT pillRc = { box.right - ScalePx(276, dpi), box.top + ScalePx(11, dpi), box.right - ScalePx(22, dpi), box.top + ScalePx(35, dpi) };
@@ -1272,7 +1272,7 @@ static void OpenSettingsWindow() {
 
         g_hSettingsWnd = CreateWindowExW(
             0, L"SurroundSplitSettingsWnd",
-            L"SurroundSplit v2.0.1 \u2014 Settings & Multi-Monitor Dashboard",
+            L"SurroundSplit v2.0.2 \u2014 Settings & Multi-Monitor Dashboard",
             style, startX, startY, winW, winH,
             NULL, NULL, hInst, NULL);
     }
