@@ -31,6 +31,9 @@
 #ifndef GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
 #define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 0x00000004
 #endif
+#ifndef GET_MODULE_HANDLE_EX_FLAG_PIN
+#define GET_MODULE_HANDLE_EX_FLAG_PIN 0x00000001
+#endif
 
 static const HMONITOR HMON_VIRTUAL_COL1 = (HMONITOR)(ULONG_PTR)0x7FFE5353;
 static const HMONITOR HMON_VIRTUAL_COL2 = (HMONITOR)(ULONG_PTR)0x7FFE5354;
@@ -754,6 +757,11 @@ static BOOL CALLBACK InitProcessOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         fnDefSubclassProc = (PFN_DefSubclassProc)GetProcAddress(hComCtl, "DefSubclassProc");
         if (!fnDefSubclassProc) fnDefSubclassProc = (PFN_DefSubclassProc)GetProcAddress(hComCtl, MAKEINTRESOURCEA(413));
     }
+    HMODULE hPinned = NULL;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        (LPCWSTR)InitProcessOnceCallback,
+        &hPinned);
 
     if (!g_isExplorer) {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
@@ -778,6 +786,27 @@ static BOOL CALLBACK InitProcessOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     return TRUE;
 }
 
+static void RepatchLoadedModulesOnReattach() {
+    if (g_isExplorer) return;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap != INVALID_HANDLE_VALUE) {
+        MODULEENTRY32W me;
+        ZeroMemory(&me, sizeof(me));
+        me.dwSize = sizeof(me);
+        if (Module32FirstW(snap, &me)) {
+            do {
+                PatchOrRestoreModuleIAT(me.hModule, false);
+            } while (Module32NextW(snap, &me));
+        }
+        CloseHandle(snap);
+    } else {
+        PatchOrRestoreModuleIAT(GetModuleHandleW(NULL), false);
+    }
+    if (ResolveRealSurroundMonitor() != NULL) {
+        EnumWindows(NotifyDisplayChangeEnumProc, (LPARAM)GetCurrentProcessId());
+    }
+}
+
 static void EnsureInitialized() {
     InitOnceExecuteOnce(&g_initOnce, InitProcessOnceCallback, NULL, NULL);
 }
@@ -787,6 +816,9 @@ static bool IsEligibleTopLevelWindow(HWND hwnd) {
     LONG style = GetWindowLongW(hwnd, GWL_STYLE);
     if (style & WS_CHILD) return false;
     if (GetAncestor(hwnd, GA_PARENT) != GetDesktopWindow()) return false;
+    if (!IsWindowVisible(hwnd) && !(style & (WS_MAXIMIZEBOX | WS_THICKFRAME))) {
+        return false;
+    }
 
     wchar_t cls[64];
     cls[0] = L'\0';
@@ -798,6 +830,11 @@ static bool IsEligibleTopLevelWindow(HWND hwnd) {
         _wcsicmp(cls, L"WorkerW") == 0 ||
         _wcsicmp(cls, L"#32768") == 0 ||
         _wcsicmp(cls, L"tooltips_class32") == 0 ||
+        _wcsicmp(cls, L"GDI+ Hook Window Class") == 0 ||
+        _wcsicmp(cls, L"IME") == 0 ||
+        _wcsicmp(cls, L"MSCTFIME UI") == 0 ||
+        _wcsicmp(cls, L"CicMarshalWndClass") == 0 ||
+        _wcsicmp(cls, L"CicLoaderWndClass") == 0 ||
         _wcsicmp(cls, L"SysShadow") == 0) {
         return false;
     }
@@ -888,6 +925,12 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
         RemovePropW(hwnd, L"SSM_Sub");
         return 0;
+    }
+    if (uMsg == WM_QUERYENDSESSION || uMsg == WM_ENDSESSION) {
+        if (uMsg == WM_ENDSESSION && wParam != FALSE) {
+            InterlockedExchange(&g_shuttingDown, 1);
+        }
+        return fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
     }
 
     if (uMsg == WM_NCDESTROY) {
@@ -1173,6 +1216,12 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK CallWndProcHook(int nCode, WPA
             if (cwp->hwnd) RefreshMaximizedBounds(cwp->hwnd);
             return CallNextHookEx(NULL, nCode, wParam, lParam);
         }
+        if (g_msgAttach != 0 && cwp->message == g_msgAttach) {
+            if (InterlockedCompareExchange(&g_shuttingDown, 0, 1) == 1) {
+                LoadConfig();
+                RepatchLoadedModulesOnReattach();
+            }
+        }
 
         if (!g_shuttingDown && cwp->hwnd) {
             bool isAttach = (g_msgAttach != 0 && cwp->message == g_msgAttach);
@@ -1201,6 +1250,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
             }
 
             static const wchar_t* const kIgnoreExes[] = {
+                L"svchost.exe", L"ctfmon.exe", L"TextInputHost.exe",
+                L"RuntimeBroker.exe", L"dllhost.exe", L"backgroundTaskHost.exe",
+                L"conhost.exe", L"fontdrvhost.exe", L"WUDFHost.exe",
+                L"spoolsv.exe", L"SearchIndexer.exe", L"audiodg.exe",
+                L"SecurityHealthSystray.exe", L"SecurityHealthService.exe",
+                L"Widgets.exe", L"WidgetService.exe",
+                L"PhoneExperienceHost.exe", L"CrossDeviceService.exe",
                 L"dwm.exe", L"csrss.exe", L"winlogon.exe", L"LogonUI.exe",
                 L"ShellExperienceHost.exe", L"StartMenuExperienceHost.exe",
                 L"SearchHost.exe", L"ShellHost.exe", L"sihost.exe",
