@@ -12,6 +12,10 @@
 #define MOD_NOREPEAT 0x4000
 #endif
 
+#ifndef SHUTDOWN_NORETRY
+#define SHUTDOWN_NORETRY 0x00000001
+#endif
+
 static BOOL CALLBACK BroadcastMsgEnumProc(HWND hwnd, LPARAM lParam) {
     DWORD_PTR res = 0;
     SendMessageTimeoutW(hwnd, (UINT)lParam, 0, 0, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 60, &res);
@@ -378,11 +382,18 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
         }
         return 0;
     }
+    if (uMsg == WM_QUERYENDSESSION) {
+        return TRUE;
+    }
+    if (uMsg == WM_ENDSESSION && wParam != FALSE) {
+        ExitProcess(0);
+    }
     return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 }
 #endif
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
+    SetProcessShutdownParameters(0x100, SHUTDOWN_NORETRY);
 #ifdef _WIN64
     const wchar_t* kMutexName = L"Local\\SurroundSplitHost64_Mutex";
     const wchar_t* kDllName   = L"SurroundSplit64.dll";
