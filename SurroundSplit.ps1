@@ -1,24 +1,25 @@
 <#
 .SYNOPSIS
-    SurroundSplit — Spanned Taskbar + Zero-Spill Per-Monitor Maximize & Fullscreen for NVIDIA Surround on Windows 10/11.
+    SurroundSplit v2.0 — Spanned Taskbar + Zero-Spill Per-Monitor Maximize, Fullscreen, Live Seam Drag-Snap, Tiling & Settings Dashboard for NVIDIA Surround on Windows 10/11.
 
 .DESCRIPTION
-    All-in-one installer, compiler, NVIDIA nvsmartmax patcher, configurator, and uninstaller.
+    All-in-one installer, compiler, NVIDIA nvsmartmax patcher, GUI/CLI configurator, and uninstaller.
     Compatible with both Windows PowerShell 5.1 and PowerShell 7+.
 
 .PARAMETER Action
-    Menu | Install | Uninstall | Start | Stop | Restart | Status | Configure | DisableNvSmartMax | RestoreNvSmartMax | BuildOnly | LogonStart
+    Menu | Install | Uninstall | Start | Stop | Restart | Status | Configure | Gui | DisableNvSmartMax | RestoreNvSmartMax | BuildOnly | LogonStart
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("Menu", "Install", "Uninstall", "Start", "Stop", "Restart", "Status", "Configure", "DisableNvSmartMax", "RestoreNvSmartMax", "BuildOnly", "LogonStart")]
+    [ValidateSet("Menu", "Install", "Uninstall", "Start", "Stop", "Restart", "Status", "Configure", "Gui", "DisableNvSmartMax", "RestoreNvSmartMax", "BuildOnly", "LogonStart")]
     [string]$Action = "Menu",
 
     [string]$InstallDir = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "SurroundSplit"),
     [switch]$SkipNvSmartMaxPatch,
     [switch]$RestoreNvSmartMaxOnUninstall,
     [switch]$ForceRebuild,
-    [switch]$NoAutoStart
+    [switch]$NoAutoStart,
+    [switch]$OpenGuiAfterInstall
 )
 
 $ErrorActionPreference = "Stop"
@@ -44,6 +45,7 @@ function Ensure-Admin {
     if ($RestoreNvSmartMaxOnUninstall) { $argList += "-RestoreNvSmartMaxOnUninstall" }
     if ($ForceRebuild) { $argList += "-ForceRebuild" }
     if ($NoAutoStart) { $argList += "-NoAutoStart" }
+    if ($OpenGuiAfterInstall) { $argList += "-OpenGuiAfterInstall" }
     Start-Process -FilePath $psExe -Verb RunAs -ArgumentList ($argList -join " ")
     exit
 }
@@ -210,7 +212,7 @@ function Build-SurroundSplitBinaries {
     Copy-Item -Path $dllSrc -Destination (Join-Path $OutDir "SurroundSplitDll.cpp") -Force
     Copy-Item -Path $hostSrc -Destination (Join-Path $OutDir "SurroundSplitHost.cpp") -Force
 
-    Write-Host "[*] Compiling 64-bit & 32-bit native hooks with MSVC ($($msvc.VsPath))..." -ForegroundColor Cyan
+    Write-Host "[*] Compiling 64-bit & 32-bit SurroundSplit v2.0 native binaries with MSVC ($($msvc.VsPath))..." -ForegroundColor Cyan
     & cmd.exe /c "`"$($msvc.Vc64)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit64.dll && cl.exe /nologo /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost64.exe /link /SUBSYSTEM:WINDOWS"
     & cmd.exe /c "`"$($msvc.Vc32)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit32.dll && cl.exe /nologo /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost32.exe /link /SUBSYSTEM:WINDOWS"
 
@@ -236,9 +238,9 @@ function Get-IniValue {
 }
 
 function Set-IniValue {
-    param([string]$Path, [string]$Key, [string]$Value)
+    param([string]$Path, [string]$Key, [string]$Value, [string]$Section = "General")
     if (-not (Test-Path $Path)) {
-        Set-Content -Path $Path -Value "[General]`r`n$Key=$Value`r`n" -Encoding UTF8
+        Set-Content -Path $Path -Value "[$Section]`r`n$Key=$Value`r`n" -Encoding UTF8
         return
     }
     $lines = @(Get-Content -Path $Path)
@@ -254,6 +256,14 @@ function Set-IniValue {
     Set-Content -Path $Path -Value $lines -Encoding UTF8
 }
 
+function Clear-UnusedStampedDlls {
+    param([string]$Dir)
+    if (-not (Test-Path $Dir)) { return }
+    Remove-Item (Join-Path $Dir "*.old_*") -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $Dir "SurroundSplit64_*.dll") -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $Dir "SurroundSplit32_*.dll") -Force -ErrorAction SilentlyContinue
+}
+
 function Install-SurroundSplit {
     Ensure-Admin -TargetAction "Install"
 
@@ -263,7 +273,6 @@ function Install-SurroundSplit {
 
     Stop-SurroundSplitProcesses
 
-    # Clean up legacy v1 folder/task if upgrading from SurroundSplitMax
     Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
     $legacyDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "SurroundSplitMax"
     if ((Test-Path $legacyDir) -and ($legacyDir -ne $InstallDir)) {
@@ -276,7 +285,7 @@ function Install-SurroundSplit {
     }
 
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    Remove-Item (Join-Path $InstallDir "*.old_*") -Force -ErrorAction SilentlyContinue
+    Clear-UnusedStampedDlls -Dir $InstallDir
 
     $stamp = [DateTime]::UtcNow.Ticks
     foreach ($b in $BinNames) {
@@ -285,18 +294,34 @@ function Install-SurroundSplit {
             Move-Item -Path $existing -Destination "$existing.old_$stamp" -Force -ErrorAction SilentlyContinue
         }
     }
-    Remove-Item (Join-Path $InstallDir "*.old_*") -Force -ErrorAction SilentlyContinue
+    Clear-UnusedStampedDlls -Dir $InstallDir
 
     $prebuiltDir = Join-Path $ScriptRoot "bin"
     $hasPrebuilt = (-not $ForceRebuild) -and (($BinNames | Where-Object { Test-Path (Join-Path $prebuiltDir $_) }).Count -eq 4)
 
     if ($hasPrebuilt) {
-        Write-Host "[*] Installing pre-compiled binaries from '$prebuiltDir'..." -ForegroundColor Cyan
+        Write-Host "[*] Installing pre-compiled SurroundSplit v2.0 binaries from '$prebuiltDir'..." -ForegroundColor Cyan
         foreach ($b in $BinNames) {
             Copy-Item -Path (Join-Path $prebuiltDir $b) -Destination (Join-Path $InstallDir $b) -Force
         }
     } else {
         Build-SurroundSplitBinaries -OutDir $InstallDir
+    }
+
+    # If a previous pinned hook DLL is still mapped in open processes during a live mid-session upgrade,
+    # stage a uniquely named DLL in state.ini so Windows loads the new v2.0 hook immediately into all open apps.
+    $stateIni = Join-Path $InstallDir "state.ini"
+    $lockedOld = @(Get-ChildItem -Path $InstallDir -Filter "*.old_*" -ErrorAction SilentlyContinue)
+    $lockedStamped = @(Get-ChildItem -Path $InstallDir -Filter "SurroundSplit64_*.dll" -ErrorAction SilentlyContinue) +
+                     @(Get-ChildItem -Path $InstallDir -Filter "SurroundSplit32_*.dll" -ErrorAction SilentlyContinue)
+    if (($lockedOld.Count -gt 0) -or ($lockedStamped.Count -gt 0)) {
+        $s64 = "SurroundSplit64_$stamp.dll"
+        $s32 = "SurroundSplit32_$stamp.dll"
+        Copy-Item -Path (Join-Path $InstallDir "SurroundSplit64.dll") -Destination (Join-Path $InstallDir $s64) -Force
+        Copy-Item -Path (Join-Path $InstallDir "SurroundSplit32.dll") -Destination (Join-Path $InstallDir $s32) -Force
+        Set-Content -Path $stateIni -Value "[Internal]`r`nActiveDll64=$s64`r`nActiveDll32=$s32`r`n" -Encoding Unicode
+    } else {
+        Remove-Item -Path $stateIni -Force -ErrorAction SilentlyContinue
     }
 
     Copy-Item -Path $PSCommandPath -Destination (Join-Path $InstallDir "SurroundSplit.ps1") -Force -ErrorAction SilentlyContinue
@@ -307,6 +332,18 @@ function Install-SurroundSplit {
             Copy-Item -Path $cfgDefault -Destination $cfgDest -Force
         } else {
             Set-IniValue -Path $cfgDest -Key "Enabled" -Value "1"
+        }
+    } else {
+        # Ensure new v2.0 keys exist with defaults on upgrade while preserving user settings
+        foreach ($pair in @(
+            @{K="BezelGapPx"; V="0"},
+            @{K="AutoFixBezelSpawns"; V="1"},
+            @{K="SeamDragSnap"; V="1"},
+            @{K="SnapHotkeys"; V="1"}
+        )) {
+            if ((Get-IniValue -Path $cfgDest -Key $pair.K -Default "__MISSING__") -eq "__MISSING__") {
+                Set-IniValue -Path $cfgDest -Key $pair.K -Value $pair.V
+            }
         }
     }
 
@@ -320,7 +357,12 @@ function Install-SurroundSplit {
         Write-Host "[OK] Registered auto-start Scheduled Task '$TaskName' (with automatic NVIDIA driver-update self-heal)." -ForegroundColor Green
     }
 
-    Start-Process -FilePath (Join-Path $InstallDir "SurroundSplitHost64.exe")
+    $hostExe = Join-Path $InstallDir "SurroundSplitHost64.exe"
+    if ($OpenGuiAfterInstall) {
+        Start-Process -FilePath $hostExe -ArgumentList "--settings"
+    } else {
+        Start-Process -FilePath $hostExe
+    }
     Start-Sleep -Milliseconds 500
     Show-Status
 }
@@ -339,9 +381,11 @@ function Uninstall-SurroundSplit {
 
     if (Test-Path $InstallDir) {
         $stamp = [DateTime]::UtcNow.Ticks
-        foreach ($b in $BinNames) {
-            $p = Join-Path $InstallDir $b
-            if (Test-Path $p) { Move-Item $p "$p.old_$stamp" -Force -ErrorAction SilentlyContinue }
+        Get-ChildItem -Path $InstallDir -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+            Move-Item $_.FullName "$($_.FullName).old_$stamp" -Force -ErrorAction SilentlyContinue
+        }
+        Get-ChildItem -Path $InstallDir -Filter "*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+            Move-Item $_.FullName "$($_.FullName).old_$stamp" -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -350,7 +394,7 @@ function Uninstall-SurroundSplit {
 
 function Show-Status {
     Write-Host ""
-    Write-Host "=== SurroundSplit Status ===" -ForegroundColor Cyan
+    Write-Host "=== SurroundSplit v2.0 Status ===" -ForegroundColor Cyan
     $procs = @(Get-Process -Name "SurroundSplitHost64", "SurroundSplitHost32" -ErrorAction SilentlyContinue)
     if ($procs.Count -gt 0) {
         foreach ($p in $procs) {
@@ -367,18 +411,32 @@ function Show-Status {
 
     $cfgPath = Join-Path $InstallDir "config.ini"
     if (Test-Path $cfgPath) {
-        Write-Host ("  Config Summary  : Enabled={0}, GridColumns={1}, SplitMax={2}, SplitFS={3}, ZeroSpill={4}, TrayIcon={5}" -f `
+        Write-Host ("  Config Summary  : Enabled={0}, Grid={1}, Max={2}, FS={3}, ZeroSpill={4}, DragSnap={5}, SnapKeys={6}, BezelFix={7}" -f `
             (Get-IniValue $cfgPath "Enabled" "1"),
             (Get-IniValue $cfgPath "GridColumns" "0"),
             (Get-IniValue $cfgPath "SplitMaximize" "1"),
             (Get-IniValue $cfgPath "SplitFullscreen" "1"),
             (Get-IniValue $cfgPath "ZeroSpillBorders" "1"),
-            (Get-IniValue $cfgPath "TrayIcon" "1"))
+            (Get-IniValue $cfgPath "SeamDragSnap" "1"),
+            (Get-IniValue $cfgPath "SnapHotkeys" "1"),
+            (Get-IniValue $cfgPath "AutoFixBezelSpawns" "1"))
     }
     Write-Host ""
 }
 
+function Open-SettingsGui {
+    $hostExe = Join-Path $InstallDir "SurroundSplitHost64.exe"
+    if (Test-Path $hostExe) {
+        Start-Process -FilePath $hostExe -ArgumentList "--settings"
+        Write-Host "[OK] Opened SurroundSplit v2.0 Settings Dashboard & Live Monitor Map." -ForegroundColor Green
+        return $true
+    }
+    return $false
+}
+
 function Invoke-ConfigureMenu {
+    if (Open-SettingsGui) { return }
+
     $cfgPath = Join-Path $InstallDir "config.ini"
     if (-not (Test-Path $cfgPath)) {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
@@ -392,49 +450,55 @@ function Invoke-ConfigureMenu {
         $smax = Get-IniValue $cfgPath "SplitMaximize" "1"
         $sfs  = Get-IniValue $cfgPath "SplitFullscreen" "1"
         $zsp  = Get-IniValue $cfgPath "ZeroSpillBorders" "1"
+        $bfx  = Get-IniValue $cfgPath "AutoFixBezelSpawns" "1"
+        $dsn  = Get-IniValue $cfgPath "SeamDragSnap" "1"
         $smod = Get-IniValue $cfgPath "SpanModifier" "1"
         $mhk  = Get-IniValue $cfgPath "MoveMonitorHotkeys" "1"
+        $shk  = Get-IniValue $cfgPath "SnapHotkeys" "1"
         $tray = Get-IniValue $cfgPath "TrayIcon" "1"
         $auto = Get-IniValue $cfgPath "AutoPatchNvSmartMax" "1"
         $excl = Get-IniValue $cfgPath "ExcludedProcesses" ""
 
-        $gridLabel = switch ($grid) { "2" { "Force 1x2 (2 Monitors)" } "3" { "Force 1x3 (3 Monitors)" } default { "Auto-Detect (1x2 / 1x3)" } }
+        $gridLabel = switch ($grid) { "2" { "Force 1x2" } "3" { "Force 1x3" } "4" { "Force 1x4" } default { "Auto-Detect (1x2/1x3/1x4)" } }
         $modLabel  = switch ($smod) { "1" { "Shift" } "2" { "Ctrl" } "3" { "Alt" } default { "Disabled" } }
 
         Write-Host ""
-        Write-Host "=== SurroundSplit Live Configuration ($cfgPath) ===" -ForegroundColor Cyan
+        Write-Host "=== SurroundSplit v2.0 Configuration ($cfgPath) ===" -ForegroundColor Cyan
         Write-Host "  [1] Master Enabled                         : $(if ($en -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [2] Surround Grid Layout                   : $gridLabel"
         Write-Host "  [3] Single-Monitor Maximize (WS_MAXIMIZE)  : $(if ($smax -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [4] Single-Monitor Fullscreen & F11        : $(if ($sfs -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [5] Zero-Spill Seamless Borders            : $(if ($zsp -eq '1') {'ON'} else {'OFF'})"
-        Write-Host "  [6] 2-Monitor Span Modifier Key            : $modLabel (+ Shift+F11 live fullscreen toggle)"
-        Write-Host "  [7] Move Column Hotkeys (Ctrl+Alt+Arrows)  : $(if ($mhk -eq '1') {'ON'} else {'OFF'})"
-        Write-Host "  [8] System Tray Icon                       : $(if ($tray -eq '1') {'ON'} else {'OFF'})"
-        Write-Host "  [9] Auto-Disable nvsmartmax After Updates  : $(if ($auto -eq '1') {'ON'} else {'OFF'})"
+        Write-Host "  [6] Auto-Center Bezel-Split Popups         : $(if ($bfx -eq '1') {'ON'} else {'OFF'})"
+        Write-Host "  [7] Live Seam & Edge Mouse Drag-Snap       : $(if ($dsn -eq '1') {'ON'} else {'OFF'})"
+        Write-Host "  [8] Multi-Monitor Span Modifier Key        : $modLabel (+ Shift+F11 / Win+Alt+S)"
+        Write-Host "  [9] Monitor Hop & Power Hotkeys            : $(if ($mhk -eq '1') {'ON'} else {'OFF'})"
+        Write-Host "  [T] Half & Quarter Tiling Hotkeys          : $(if ($shk -eq '1') {'ON'} else {'OFF'})"
+        Write-Host "  [I] System Tray Icon                       : $(if ($tray -eq '1') {'ON'} else {'OFF'})"
+        Write-Host "  [A] Auto-Disable nvsmartmax After Updates  : $(if ($auto -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [E] Excluded Processes (e.g. racing sims)  : $(if ($excl) {$excl} else {'(none)'})"
         Write-Host "  [Q] Save & Apply Live"
         $choice = (Read-Host "Select option to toggle/edit").Trim().ToUpper()
 
         switch ($choice) {
             "1" { Set-IniValue $cfgPath "Enabled" ($(if ($en -eq '1') {'0'} else {'1'})) }
-            "2" { Set-IniValue $cfgPath "GridColumns" ($(switch ($grid) { "0" {"2"} "2" {"3"} default {"0"} })) }
+            "2" { Set-IniValue $cfgPath "GridColumns" ($(switch ($grid) { "0" {"2"} "2" {"3"} "3" {"4"} default {"0"} })) }
             "3" { Set-IniValue $cfgPath "SplitMaximize" ($(if ($smax -eq '1') {'0'} else {'1'})) }
             "4" { Set-IniValue $cfgPath "SplitFullscreen" ($(if ($sfs -eq '1') {'0'} else {'1'})) }
             "5" { Set-IniValue $cfgPath "ZeroSpillBorders" ($(if ($zsp -eq '1') {'0'} else {'1'})) }
-            "6" { Set-IniValue $cfgPath "SpanModifier" ($(switch ($smod) { "1" {"2"} "2" {"3"} "3" {"0"} default {"1"} })) }
-            "7" { Set-IniValue $cfgPath "MoveMonitorHotkeys" ($(if ($mhk -eq '1') {'0'} else {'1'})) }
-            "8" { Set-IniValue $cfgPath "TrayIcon" ($(if ($tray -eq '1') {'0'} else {'1'})) }
-            "9" { Set-IniValue $cfgPath "AutoPatchNvSmartMax" ($(if ($auto -eq '1') {'0'} else {'1'})) }
+            "6" { Set-IniValue $cfgPath "AutoFixBezelSpawns" ($(if ($bfx -eq '1') {'0'} else {'1'})) }
+            "7" { Set-IniValue $cfgPath "SeamDragSnap" ($(if ($dsn -eq '1') {'0'} else {'1'})) }
+            "8" { Set-IniValue $cfgPath "SpanModifier" ($(switch ($smod) { "1" {"2"} "2" {"3"} "3" {"0"} default {"1"} })) }
+            "9" { Set-IniValue $cfgPath "MoveMonitorHotkeys" ($(if ($mhk -eq '1') {'0'} else {'1'})) }
+            "T" { Set-IniValue $cfgPath "SnapHotkeys" ($(if ($shk -eq '1') {'0'} else {'1'})) }
+            "I" { Set-IniValue $cfgPath "TrayIcon" ($(if ($tray -eq '1') {'0'} else {'1'})) }
+            "A" { Set-IniValue $cfgPath "AutoPatchNvSmartMax" ($(if ($auto -eq '1') {'0'} else {'1'})) }
             "E" {
                 $newExcl = Read-Host "Enter comma-separated .exe names to exclude (blank to clear)"
                 Set-IniValue $cfgPath "ExcludedProcesses" $newExcl.Trim()
             }
             "Q" {
                 Send-ReloadBroadcast
-                Stop-SurroundSplitProcesses
-                $hostExe = Join-Path $InstallDir "SurroundSplitHost64.exe"
-                if (Test-Path $hostExe) { Start-Process -FilePath $hostExe }
                 Write-Host "[OK] Configuration saved and applied live." -ForegroundColor Green
                 return
             }
@@ -450,6 +514,7 @@ switch ($Action) {
     "BuildOnly"         { Build-SurroundSplitBinaries -OutDir (Join-Path $ScriptRoot "bin") }
     "Status"            { Show-Status }
     "Configure"         { Invoke-ConfigureMenu }
+    "Gui"               { if (-not (Open-SettingsGui)) { throw "SurroundSplit is not installed at '$InstallDir'. Run Install first." } }
     "Stop"              { Stop-SurroundSplitProcesses; Show-Status }
     "Start" {
         $exe = Join-Path $InstallDir "SurroundSplitHost64.exe"
@@ -467,6 +532,13 @@ switch ($Action) {
         Show-Status
     }
     "LogonStart" {
+        Clear-UnusedStampedDlls -Dir $InstallDir
+        $lockedRemaining = @(Get-ChildItem -Path $InstallDir -Filter "*.old_*" -ErrorAction SilentlyContinue) +
+                           @(Get-ChildItem -Path $InstallDir -Filter "SurroundSplit64_*.dll" -ErrorAction SilentlyContinue) +
+                           @(Get-ChildItem -Path $InstallDir -Filter "SurroundSplit32_*.dll" -ErrorAction SilentlyContinue)
+        if ($lockedRemaining.Count -eq 0) {
+            Remove-Item -Path (Join-Path $InstallDir "state.ini") -Force -ErrorAction SilentlyContinue
+        }
         $cfgPath = Join-Path $InstallDir "config.ini"
         if ((Get-IniValue $cfgPath "AutoPatchNvSmartMax" "1") -eq "1") {
             if ((Test-IsAdmin) -and (Test-NvSmartMaxActive)) {
@@ -479,9 +551,9 @@ switch ($Action) {
     "Menu" {
         while ($true) {
             Show-Status
-            Write-Host "=== SurroundSplit Manager ===" -ForegroundColor Cyan
-            Write-Host "  [1] Install / Update SurroundSplit (Disable nvsmartmax + Build/Install + Auto-Start)"
-            Write-Host "  [2] Configure Options (Grid 1x2/1x3, Maximize, Fullscreen, Hotkeys, Tray Icon, Exclusions)"
+            Write-Host "=== SurroundSplit v2.0 Manager ===" -ForegroundColor Cyan
+            Write-Host "  [1] Install / Update SurroundSplit v2.0 (Disable nvsmartmax + Build/Install + Auto-Start)"
+            Write-Host "  [2] Open Settings Dashboard & Live Monitor Map"
             Write-Host "  [3] Start / Restart SurroundSplit"
             Write-Host "  [4] Stop SurroundSplit"
             Write-Host "  [5] Disable NVIDIA nvsmartmax Only (Unlock Spanned Taskbar)"
