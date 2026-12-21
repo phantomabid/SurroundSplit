@@ -43,6 +43,23 @@ static BOOL CALLBACK BroadcastMsgEnumProc(HWND hwnd, LPARAM lParam) {
     return TRUE;
 }
 
+static void BroadcastMessageWithTaskbarThreads(UINT msg) {
+    if (msg == 0) return;
+    EnumWindows(BroadcastMsgEnumProc, (LPARAM)msg);
+    HWND hTray = FindWindowW(L"Shell_TrayWnd", NULL);
+    if (hTray) {
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(hTray, msg, 0, 0, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 60, &res);
+        EnumChildWindows(hTray, BroadcastMsgEnumProc, (LPARAM)msg);
+    }
+    HWND hSec = NULL;
+    while ((hSec = FindWindowExW(NULL, hSec, L"Shell_SecondaryTrayWnd", NULL)) != NULL) {
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(hSec, msg, 0, 0, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 60, &res);
+        EnumChildWindows(hSec, BroadcastMsgEnumProc, (LPARAM)msg);
+    }
+}
+
 #ifdef _WIN64
 #define WM_TRAYICON (WM_APP + 1)
 static const COLORREF kPinnedBorderRgb = RGB(0, 188, 242);
@@ -250,8 +267,8 @@ static void UpdateTrayIcon() {
     if (!g_hTrayWnd) return;
     if (g_hcfg.trayIcon) {
         wcscpy_s(g_nid.szTip, g_hcfg.enabled
-            ? L"SurroundSplit v2.4.0 (Active - Double-click for Settings)"
-            : L"SurroundSplit v2.4.0 (Paused - Double-click for Settings)");
+            ? L"SurroundSplit v2.4.1 (Active - Double-click for Settings)"
+            : L"SurroundSplit v2.4.1 (Paused - Double-click for Settings)");
         if (!g_trayAdded) {
             g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &g_nid) == TRUE);
         } else {
@@ -278,7 +295,7 @@ static void ReloadAndBroadcast() {
         InvalidateRect(g_hSettingsWnd, NULL, TRUE);
     }
     if (g_msgReload != 0) {
-        EnumWindows(BroadcastMsgEnumProc, (LPARAM)g_msgReload);
+        BroadcastMessageWithTaskbarThreads(g_msgReload);
     }
 }
 
@@ -309,30 +326,8 @@ static void GetHostColBounds(const MONITORINFOEXW& full, int cols, int col, LONG
     outR = (col == cols - 1) ? full.rcMonitor.right : (outL + colW);
 }
 
-static void AdjustHostWorkRectForAutoHideTaskbar(const MONITORINFOEXW& full, RECT& work) {
-    if (EqualRect(&full.rcWork, &full.rcMonitor)) {
-        HWND hTray = FindWindowW(L"Shell_TrayWnd", NULL);
-        HMONITOR hTrayMon = hTray ? MonitorFromWindow(hTray, MONITOR_DEFAULTTONULL) : NULL;
-        if (hTrayMon != NULL) {
-            MONITORINFOEXW tmi;
-            ZeroMemory(&tmi, sizeof(tmi));
-            tmi.cbSize = sizeof(tmi);
-            if (GetMonitorInfoW(hTrayMon, &tmi) && EqualRect(&tmi.rcMonitor, &full.rcMonitor)) {
-                RECT tr;
-                if (GetWindowRect(hTray, &tr)) {
-                    if (tr.top >= full.rcMonitor.bottom - 64) work.bottom -= 1;
-                    else if (tr.bottom <= full.rcMonitor.top + 64) work.top += 1;
-                    else if (tr.right <= full.rcMonitor.left + 64 && work.left == full.rcMonitor.left) work.left += 1;
-                    else if (tr.left >= full.rcMonitor.right - 64 && work.right == full.rcMonitor.right) work.right -= 1;
-                }
-            }
-        }
-    }
-}
-
 static void GetHostFullWorkRect(const MONITORINFOEXW& full, RECT& outWork) {
     outWork = full.rcWork;
-    AdjustHostWorkRectForAutoHideTaskbar(full, outWork);
 }
 
 static void GetHostColWorkRect(const MONITORINFOEXW& full, int cols, int col, RECT& outWork) {
@@ -410,9 +405,17 @@ static void GetHostFramePadding(HWND hwnd, int& fx, int& fy) {
     }
 }
 
+static bool IsHostFramelessFullscreenStyle(LONG style) {
+    return (style & (WS_CAPTION | WS_THICKFRAME)) == 0;
+}
+
+static bool IsHostDesktopMaximizedStyle(LONG style) {
+    return ((style & WS_MAXIMIZE) != 0) && !IsHostFramelessFullscreenStyle(style);
+}
+
 static bool IsHostBorderlessFullscreen(HWND hwnd, const RECT& rc, const MONITORINFOEXW& full, int cols) {
     LONG style = GetWindowLongW(hwnd, GWL_STYLE);
-    if (style & WS_MAXIMIZE) return false;
+    if (IsHostDesktopMaximizedStyle(style)) return false;
     if (GetPropW(hwnd, L"SSM_Snapped") != NULL) return false;
     int monW = full.rcMonitor.right - full.rcMonitor.left;
     int monH = full.rcMonitor.bottom - full.rcMonitor.top;
@@ -496,7 +499,7 @@ static void HandleSpanFullscreenHotkey() {
     int w = rc.right - rc.left;
     int h = rc.bottom - rc.top;
 
-    if (!(style & WS_MAXIMIZE) && h >= (monH - 8)) {
+    if (!IsHostDesktopMaximizedStyle(style) && h >= (monH - 8)) {
         if (w >= (monW - 16)) {
             ULONG_PTR saved = (ULONG_PTR)GetPropW(fg, L"SSM_Col");
             int col = (saved >= 1 && (int)saved <= cols) ? (int)(saved - 1) : 0;
@@ -566,7 +569,7 @@ static void HandleUniversalSpanToggle() {
         return;
     }
 
-    if (style & WS_MAXIMIZE) {
+    if (IsHostDesktopMaximizedStyle(style)) {
         int fx = 0, fy = 0;
         GetHostFramePadding(fg, fx, fy);
         if (GetPropW(fg, L"SSM_SpanMax")) {
@@ -668,7 +671,7 @@ static void HandleMoveColumnHotkey(int delta) {
     GetHostColBounds(full, cols, nextCol, nextL, nextR);
     LONG style = GetWindowLongW(fg, GWL_STYLE);
 
-    if (style & WS_MAXIMIZE) {
+    if (IsHostDesktopMaximizedStyle(style)) {
         RemovePropW(fg, L"SSM_SpanMax");
         int fx = 0, fy = 0;
         GetHostFramePadding(fg, fx, fy);
@@ -949,8 +952,7 @@ static void HandleGatherWindowsHotkey() {
 // --- Instant Responsive Auto-Hide Taskbar Engine (Zero Hover Delay, Anti-Buried Wake & No Slide Lag) ---
 static DWORD g_lastAutoHideCheckTick = 0;
 static bool  g_cachedOsAutoHideOn    = false;
-static bool  g_wasAtTaskbarEdge      = false;
-static HWND  g_lastWokenTray         = NULL;
+static DWORD g_lastEdgeWakeRetryTick = 0;
 
 static void WriteBackupInt(const wchar_t* key, int val) {
     if (!g_backupIniPath[0]) return;
@@ -1060,11 +1062,10 @@ static void SyncFastTaskbarResponsiveness() {
     ApplyOrRestoreOsTaskbarDelays(active);
     if (g_hTrayWnd) {
         if (active) {
-            SetTimer(g_hTrayWnd, TIMER_TASKBAR_WAKE, 25, NULL);
+            SetTimer(g_hTrayWnd, TIMER_TASKBAR_WAKE, 20, NULL);
         } else {
             KillTimer(g_hTrayWnd, TIMER_TASKBAR_WAKE);
-            g_wasAtTaskbarEdge = false;
-            g_lastWokenTray    = NULL;
+            g_lastEdgeWakeRetryTick = 0;
         }
     }
 }
@@ -1090,7 +1091,7 @@ static bool IsTrueFullscreenCoveringMonitor(HMONITOR hMon, const RECT& monRc, HW
     HWND root = GetAncestor(fg, GA_ROOT);
     if (root) fg = root;
     LONG style = GetWindowLongW(fg, GWL_STYLE);
-    if (style & (WS_MAXIMIZE | WS_MINIMIZE)) return false;
+    if (IsHostDesktopMaximizedStyle(style) || (style & WS_MINIMIZE)) return false;
 
     wchar_t cls[64];
     cls[0] = L'\0';
@@ -1105,9 +1106,37 @@ static bool IsTrueFullscreenCoveringMonitor(HMONITOR hMon, const RECT& monRc, HW
     if (MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != hMon) return false;
     RECT rc;
     if (!GetWindowRect(fg, &rc)) return false;
-    // True borderless/exclusive fullscreen covers the entire monitor without WS_MAXIMIZE or caption frame
     if ((style & WS_CAPTION) == WS_CAPTION) return false;
-    return (rc.left <= monRc.left && rc.top <= monRc.top && rc.right >= monRc.right && rc.bottom >= monRc.bottom);
+    POINT pt;
+    bool coversHeight = (rc.top <= monRc.top && rc.bottom >= monRc.bottom);
+    if (!coversHeight) return false;
+    if (rc.left <= monRc.left && rc.right >= monRc.right) return true;
+    if (GetCursorPos(&pt) && pt.x >= rc.left && pt.x < rc.right) return true;
+    return false;
+}
+
+static bool IsTaskbarEffectivelyCollapsed(HWND hTray, const RECT& tr, const RECT& monRc) {
+    int tbW = tr.right - tr.left;
+    int tbH = tr.bottom - tr.top;
+    if (tbW <= 0 || tbH <= 0) return true;
+
+    RECT overlap;
+    if (!IntersectRect(&overlap, &tr, &monRc)) return true;
+    int visW = overlap.right - overlap.left;
+    int visH = overlap.bottom - overlap.top;
+    if (visH < tbH / 2 || visW < tbW / 2) return true;
+
+    RECT rgnBox;
+    ZeroMemory(&rgnBox, sizeof(rgnBox));
+    int rgnType = GetWindowRgnBox(hTray, &rgnBox);
+    if (rgnType == SIMPLEREGION || rgnType == COMPLEXREGION) {
+        int rgnW = rgnBox.right - rgnBox.left;
+        int rgnH = rgnBox.bottom - rgnBox.top;
+        if ((tbW >= tbH && rgnH < tbH / 2) || (tbH > tbW && rgnW < tbW / 2)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static void StepFastTaskbarEdgeWake() {
@@ -1123,7 +1152,6 @@ static void StepFastTaskbarEdgeWake() {
     }
     if (!g_cachedOsAutoHideOn) return;
 
-    // Never wake while dragging, clicking, or resizing
     if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 || (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0) {
         return;
     }
@@ -1133,7 +1161,7 @@ static void StepFastTaskbarEdgeWake() {
     HMONITOR hMon = MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
     if (!hMon) return;
 
-    MONITORINFO mi;
+    MONITORINFOEXW mi;
     ZeroMemory(&mi, sizeof(mi));
     mi.cbSize = sizeof(mi);
     if (!GetMonitorInfoW(hMon, &mi)) return;
@@ -1144,7 +1172,6 @@ static void StepFastTaskbarEdgeWake() {
     RECT tr;
     if (!GetWindowRect(hTray, &tr)) return;
 
-    // Determine docked edge (0 = bottom, 1 = top, 2 = left, 3 = right)
     int trayW = tr.right - tr.left;
     int trayH = tr.bottom - tr.top;
     int monW  = mi.rcMonitor.right - mi.rcMonitor.left;
@@ -1159,48 +1186,32 @@ static void StepFastTaskbarEdgeWake() {
     }
 
     bool atWakeEdge = false;
-    bool farFromBar = false;
-    const LONG kWakePx  = 3;
-    const LONG kResetPx = 60;
+    const LONG kWakePx = 2;
     switch (edge) {
-        case 0: // Bottom
-            atWakeEdge = (pt.y >= mi.rcMonitor.bottom - kWakePx && pt.y <= mi.rcMonitor.bottom);
-            farFromBar = (pt.y <  mi.rcMonitor.bottom - kResetPx);
-            break;
-        case 1: // Top
-            atWakeEdge = (pt.y >= mi.rcMonitor.top && pt.y <= mi.rcMonitor.top + kWakePx);
-            farFromBar = (pt.y >  mi.rcMonitor.top + kResetPx);
-            break;
-        case 2: // Left
-            atWakeEdge = (pt.x >= mi.rcMonitor.left && pt.x <= mi.rcMonitor.left + kWakePx);
-            farFromBar = (pt.x >  mi.rcMonitor.left + kResetPx);
-            break;
-        case 3: // Right
-            atWakeEdge = (pt.x >= mi.rcMonitor.right - kWakePx && pt.x <= mi.rcMonitor.right);
-            farFromBar = (pt.x <  mi.rcMonitor.right - kResetPx);
-            break;
+        case 0: atWakeEdge = (pt.y >= mi.rcMonitor.bottom - kWakePx && pt.y <= mi.rcMonitor.bottom); break;
+        case 1: atWakeEdge = (pt.y >= mi.rcMonitor.top && pt.y <= mi.rcMonitor.top + kWakePx); break;
+        case 2: atWakeEdge = (pt.x >= mi.rcMonitor.left && pt.x <= mi.rcMonitor.left + kWakePx); break;
+        case 3: atWakeEdge = (pt.x >= mi.rcMonitor.right - kWakePx && pt.x <= mi.rcMonitor.right); break;
     }
 
-    if (farFromBar || hTray != g_lastWokenTray) {
-        if (farFromBar) g_wasAtTaskbarEdge = false;
+    if (!atWakeEdge) {
+        g_lastEdgeWakeRetryTick = 0;
+        return;
     }
 
-    if (atWakeEdge && (!g_wasAtTaskbarEdge || hTray != g_lastWokenTray)) {
-        if (IsTrueFullscreenCoveringMonitor(hMon, mi.rcMonitor, hTray)) return;
+    if (IsTrueFullscreenCoveringMonitor(hMon, mi.rcMonitor, hTray)) return;
 
-        g_wasAtTaskbarEdge = true;
-        g_lastWokenTray    = hTray;
-
-        // Fix Windows 11 25H2/26H2 DWM Z-order bug where maximized windows bury the taskbar's 2px ScreenEdgeStroke trigger
-        HWND hHit = WindowFromPoint(pt);
-        HWND hHitRoot = hHit ? GetAncestor(hHit, GA_ROOT) : NULL;
-        if (hHitRoot != hTray) {
-            SetWindowPos(hTray, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+    if (g_lastEdgeWakeRetryTick == 0 || (now - g_lastEdgeWakeRetryTick) >= 120) {
+        g_lastEdgeWakeRetryTick = now ? now : 1;
+        if (IsTaskbarEffectivelyCollapsed(hTray, tr, mi.rcMonitor)) {
+            HWND hHit = WindowFromPoint(pt);
+            HWND hHitRoot = hHit ? GetAncestor(hHit, GA_ROOT) : NULL;
+            if (hHitRoot != hTray) {
+                SetWindowPos(hTray, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS);
+            }
+            PostMessageW(hTray, WM_TIMER, 3, 0);
         }
-
-        // Fire internal TrayUI unhide timer (kTrayUITimerUnhide = 3) immediately on 0ms arrival
-        PostMessageW(hTray, WM_TIMER, 3, 0);
     }
 }
 
@@ -1296,7 +1307,7 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box, UINT dpi) {
     HGDIOBJ oldFont = SelectObject(hdc, g_hFontBold);
     SetTextColor(hdc, RGB(240, 246, 255));
     RECT titleRc = { box.left + ScalePx(22, dpi), box.top + ScalePx(12, dpi), box.right - ScalePx(290, dpi), box.top + ScalePx(36, dpi) };
-    DrawTextW(hdc, L"SurroundSplit v2.4.0 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(hdc, L"SurroundSplit v2.4.1 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     bool nvBugActive = g_nvBugActive;
     RECT pillRc = { box.right - ScalePx(276, dpi), box.top + ScalePx(11, dpi), box.right - ScalePx(22, dpi), box.top + ScalePx(35, dpi) };
@@ -1671,7 +1682,7 @@ static void OpenSettingsWindow() {
 
         g_hSettingsWnd = CreateWindowExW(
             0, L"SurroundSplitSettingsWnd",
-            L"SurroundSplit v2.4.0 \u2014 Settings & Multi-Monitor Dashboard",
+            L"SurroundSplit v2.4.1 \u2014 Settings & Multi-Monitor Dashboard",
             style, startX, startY, winW, winH,
             NULL, NULL, hInst, NULL);
     }
@@ -1973,7 +1984,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     }
 #endif
 
-    EnumWindows(BroadcastMsgEnumProc, (LPARAM)msgAttach);
+    BroadcastMessageWithTaskbarThreads(msgAttach);
 
     HANDLE waitHandles[2] = { hQuitEvent, NULL };
     DWORD  waitCount = 1;
@@ -2040,7 +2051,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     if (g_hFontSmall)   DeleteObject(g_hFontSmall);
     if (ownTrayIcon && hTrayIcon) DestroyIcon(hTrayIcon);
 #endif
-    EnumWindows(BroadcastMsgEnumProc, (LPARAM)msgDetach);
+    BroadcastMessageWithTaskbarThreads(msgDetach);
     if (hHook1) UnhookWindowsHookEx(hHook1);
     DWORD_PTR res = 0;
     SendMessageTimeoutW(HWND_BROADCAST, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 50, &res);
