@@ -1,6 +1,15 @@
-# SurroundSplit v2.0
+# SurroundSplit
+
+[![Latest Release](https://img.shields.io/github/v/release/phantomabid/SurroundSplit?color=00b4ff&label=Release)](https://github.com/phantomabid/SurroundSplit/releases/latest)
+[![Build Status](https://img.shields.io/github/actions/workflow/status/phantomabid/SurroundSplit/release.yml?branch=main&label=MSVC%20x64%2Fx86%20Build)](https://github.com/phantomabid/SurroundSplit/actions)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4)](https://github.com/phantomabid/SurroundSplit)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2ea44f)](LICENSE)
 
 **Spanned Windows Taskbar + Zero-Spill Per-Monitor Maximize, YouTube/`F11` Fullscreen, Live Inner-Bezel Aero-Snap, Quarter Tiling & Native Settings Dashboard for NVIDIA Surround on Windows 10 & 11.**
+
+<p align="center">
+  <img src="screenshot-dashboard.png" alt="SurroundSplit v2.0.1 Settings & Multi-Monitor Dashboard" width="700">
+</p>
 
 NVIDIA Surround combines two, three, or four physical displays into a single GPU-level virtual desktop (`3840×1080`, `5760×1080`, `7680×1440`, etc.)—ideal for spanning your wallpaper and taskbar or bypassing multiseat single-GPU display limits (such as **ibik ASTER** 3-monitor setups). Out of the box, however, NVIDIA Surround creates five painful desktop problems:
 
@@ -10,11 +19,11 @@ NVIDIA Surround combines two, three, or four physical displays into a single GPU
 4. **YouTube Fullscreen & `F11` Span All Monitors**: Browsers query `MonitorFromWindow` / `GetMonitorInfoW`, so fullscreen video stretches right across physical monitor bezels.
 5. **No Inner-Bezel Aero Snap & Bezel-Sliced Popups**: Windows cannot Aero-Snap at your center physical bezel (`x = 1920`), and new dialogs/installers spawn sliced right down the middle of two monitors.
 
-**SurroundSplit v2.0** fixes all five natively in **~250 KB of zero-dependency Win32 C++ (`x64` + `x86`)**.
+**SurroundSplit** fixes all five natively in **~250 KB of zero-dependency Win32 C++ (`x64` + `x86`)**.
 
 ---
 
-## Key Features in v2.0
+## Key Features
 
 - **Permanently Spanned Taskbar + Driver-Update Self-Heal**: Disables NVIDIA's buggy `nvsmartmax*.dll` / `nvsmartmaxapp*.exe` binaries in DriverStore so your Windows 10/11 taskbar spans cleanly across your Surround monitors—and automatically re-applies at sign-in after GPU driver updates.
 - **Native Win32 Settings Dashboard & Live Monitor Map**: Double-click the SurroundSplit tray icon (or run `Configure.bat`) to inspect a real-time GDI diagram of all connected displays, virtual Surround columns, taskbar health, and live toggles—no external runtimes or Notepad edits required.
