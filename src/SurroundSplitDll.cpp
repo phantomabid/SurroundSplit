@@ -1,7 +1,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <unknwn.h>
 #include <guiddef.h>
 #include <dwmapi.h>
+#ifdef _WIN64
+#include <windows.ui.composition.h>
+#endif
 #include <tlhelp32.h>
 #include <wchar.h>
 #include <string.h>
@@ -49,7 +53,7 @@ static const HMONITOR HMON_VIRTUAL_FULL = (HMONITOR)(ULONG_PTR)0x7FFE5350;
 static const HMONITOR HMON_VIRTUAL_COL1 = (HMONITOR)(ULONG_PTR)0x7FFE5353;
 static const HMONITOR HMON_VIRTUAL_COL2 = (HMONITOR)(ULONG_PTR)0x7FFE5354;
 static const HMONITOR HMON_VIRTUAL_COL3 = (HMONITOR)(ULONG_PTR)0x7FFE5355;
-static const UINT_PTR kSubclassId       = 0x53534D29;
+static const UINT_PTR kSubclassId       = 0x53534D2A;
 static const COLORREF kPinnedBorderRgb  = RGB(0, 188, 242);
 
 static LONG MinL(LONG a, LONG b) { return (a < b) ? a : b; }
@@ -65,10 +69,11 @@ struct SplitConfig {
     bool zeroSpillBorders;
     bool autoFixBezelSpawns;
     bool fastTaskbar;
+    int  taskbarAnimMs;      // 0..1 = Instant (1ms DWM min), 2..500 = show/hide slide duration in ms (default 35)
     int  spanModifier;       // 0 = None, 1 = Shift, 2 = Ctrl, 3 = Alt
 };
 
-static SplitConfig g_cfg = { true, 0, 3000, 0, true, true, true, true, true, 1 };
+static SplitConfig g_cfg = { true, 0, 3000, 0, true, true, true, true, true, 35, 1 };
 static wchar_t     g_iniPath[MAX_PATH]     = { 0 };
 static wchar_t     g_exeBaseName[MAX_PATH] = { 0 };
 static bool        g_userExcluded          = false;
@@ -119,7 +124,11 @@ static PFN_IsWindowArranged       fnIsWindowArranged          = NULL;
 static PFN_SetTimer               Real_SetTimer               = NULL;
 static PFN_TrackMouseEvent        Real_TrackMouseEvent        = NULL;
 static PFN_SetThreadpoolTimer     Real_SetThreadpoolTimer     = NULL;
+static PFN_SetThreadpoolTimer     Real_SetThreadpoolTimerKB   = NULL;
+static PFN_SetThreadpoolTimer     Real_SetThreadpoolTimerNt   = NULL;
 static PFN_SetThreadpoolTimerEx   Real_SetThreadpoolTimerEx   = NULL;
+static PFN_SetThreadpoolTimerEx   Real_SetThreadpoolTimerExKB = NULL;
+static PFN_SetThreadpoolTimerEx   Real_SetThreadpoolTimerExNt = NULL;
 static PFN_SystemParametersInfoW  Real_SystemParametersInfoW  = NULL;
 
 static PFN_SetWindowSubclass      fnSetWindowSubclass         = NULL;
@@ -192,6 +201,9 @@ static void LoadConfig() {
     g_cfg.zeroSpillBorders   = GetPrivateProfileIntW(L"General", L"ZeroSpillBorders", 1, g_iniPath) != 0;
     g_cfg.autoFixBezelSpawns = GetPrivateProfileIntW(L"General", L"AutoFixBezelSpawns", 1, g_iniPath) != 0;
     g_cfg.fastTaskbar        = GetPrivateProfileIntW(L"General", L"FastTaskbar", 1, g_iniPath) != 0;
+    g_cfg.taskbarAnimMs      = GetPrivateProfileIntW(L"General", L"TaskbarAnimMs", 35, g_iniPath);
+    if (g_cfg.taskbarAnimMs < 0) g_cfg.taskbarAnimMs = 0;
+    if (g_cfg.taskbarAnimMs > 500) g_cfg.taskbarAnimMs = 500;
     g_cfg.spanModifier       = GetPrivateProfileIntW(L"General", L"SpanModifier", 1, g_iniPath);
 
     wchar_t excl[1024];
@@ -879,9 +891,10 @@ static UINT_PTR WINAPI Hook_ExplorerSetTimer(HWND hWnd, UINT_PTR nIDEvent, UINT 
 }
 
 static BOOL WINAPI Hook_TaskbarSystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni) {
-    // Scoped strictly to taskbar.dll IAT so legacy TrayUI::SlideWindow skips its 200ms/400ms Sleep+GetTickCount loop
-    if (!g_shuttingDown && g_cfg.enabled && g_cfg.fastTaskbar &&
-        uiAction == 0x1042 /* SPI_GETCLIENTAREAANIMATION */ && pvParam != NULL) {
+    // Scoped strictly to taskbar.dll IAT: TrayUI::SlideWindow queries SPI_GETMENUANIMATION (0x1002)
+    // before entering its legacy 200ms/400ms 50-FPS Sleep(20)+GetTickCount HWND slide loop.
+    if (!g_shuttingDown && g_cfg.enabled && g_cfg.fastTaskbar && pvParam != NULL &&
+        (uiAction == 0x1002 /* SPI_GETMENUANIMATION */ || uiAction == 0x1042 /* SPI_GETCLIENTAREAANIMATION */)) {
         *(BOOL*)pvParam = FALSE;
         return TRUE;
     }
@@ -919,50 +932,41 @@ static bool ClampTaskbarHoverDueTime(const FILETIME* pftIn, DWORD msPeriod, FILE
 }
 
 static VOID WINAPI Hook_ExplorerSetThreadpoolTimer(PVOID pti, PFILETIME pftDueTime, DWORD msPeriod, DWORD msWindowLength) {
-    if (!Real_SetThreadpoolTimer) return;
+    PFN_SetThreadpoolTimer fn = Real_SetThreadpoolTimerKB ? Real_SetThreadpoolTimerKB :
+                                (Real_SetThreadpoolTimer ? Real_SetThreadpoolTimer : Real_SetThreadpoolTimerNt);
+    if (!fn) return;
     FILETIME fastFt;
     if (ClampTaskbarHoverDueTime(pftDueTime, msPeriod, fastFt)) {
-        Real_SetThreadpoolTimer(pti, &fastFt, msPeriod, msWindowLength);
+        fn(pti, &fastFt, msPeriod, msWindowLength);
         return;
     }
-    Real_SetThreadpoolTimer(pti, pftDueTime, msPeriod, msWindowLength);
+    fn(pti, pftDueTime, msPeriod, msWindowLength);
 }
 
 static BOOL WINAPI Hook_ExplorerSetThreadpoolTimerEx(PVOID pti, PFILETIME pftDueTime, DWORD msPeriod, DWORD msWindowLength) {
-    if (!Real_SetThreadpoolTimerEx) return FALSE;
+    PFN_SetThreadpoolTimerEx fn = Real_SetThreadpoolTimerExKB ? Real_SetThreadpoolTimerExKB :
+                                  (Real_SetThreadpoolTimerEx ? Real_SetThreadpoolTimerEx : Real_SetThreadpoolTimerExNt);
+    if (!fn) return FALSE;
     FILETIME fastFt;
     if (ClampTaskbarHoverDueTime(pftDueTime, msPeriod, fastFt)) {
-        return Real_SetThreadpoolTimerEx(pti, &fastFt, msPeriod, msWindowLength);
+        return fn(pti, &fastFt, msPeriod, msWindowLength);
     }
-    return Real_SetThreadpoolTimerEx(pti, pftDueTime, msPeriod, msWindowLength);
+    return fn(pti, pftDueTime, msPeriod, msWindowLength);
 }
 
 #ifdef _WIN64
-// --- Windows 11 24H2/25H2/26H2 Taskbar.View.dll Composition KeyFrameAnimation 1ms Clamp ---
-// Windows 11's XAML ShyTaskbar ignores TaskbarAnimations=0 and runs a 366.67ms KeyFrameAnimation
-// via SharedAnimations::TaskbarExpandAnimation & TaskbarCollapseAnimation (IKeyFrameAnimation::put_Duration).
+// --- Windows 11 22H2-26H2 Taskbar.View.dll Composition IKeyFrameAnimation Acceleration ---
+// Windows 11's XAML ShyTaskbar ignores TaskbarAnimations=0 and runs DWM KeyFrameAnimations via SharedAnimations:
+//   Slot 0: TaskbarExpandAnimation        (GUID E23DD66B-D21C-447E-853A-369EA21D02E7, stock 366.67 ms)
+//   Slot 1: TaskbarCollapseAnimation #1   (GUID B7A6330E-560A-4362-98F7-DE676F8C071D, stock 141.67 ms)
+//   Slot 2: TaskbarCollapseAnimation #2   (GUID 4598F99E-7CC9-42FC-A063-58B0127B0EB1, Win11 26H2 ShyTaskbar collapse)
 typedef void** (WINAPI *PFN_SharedAnimGetter)(void* pThis, void** retPair);
 
-struct RawComVtbl_KeyFrameAnim {
-    HRESULT (WINAPI *QueryInterface)(void* self, const GUID* riid, void** ppv);
-    ULONG   (WINAPI *AddRef)(void* self);
-    ULONG   (WINAPI *Release)(void* self);
-    void*   iidsSlot;
-    void*   runtimeClassSlot;
-    void*   trustLevelSlot;
-    void*   getDelayTimeSlot;
-    void*   putDelayTimeSlot;
-    HRESULT (WINAPI *get_Duration)(void* self, LONGLONG* outTicks);
-    HRESULT (WINAPI *put_Duration)(void* self, LONGLONG ticks);
-};
-
-struct RawComObj_KeyFrameAnim {
-    RawComVtbl_KeyFrameAnim* lpVtbl;
-};
-
-// Official WinRT IID_IKeyFrameAnimation {126E7F22-3AE9-4540-9A8A-DEAE8A4A4A84}
-static const GUID kIID_IKeyFrameAnimation = {
-    0x126E7F22, 0x3AE9, 0x4540, { 0x9A, 0x8A, 0xDE, 0xAE, 0x8A, 0x4A, 0x4A, 0x84 }
+enum TbAnimSlot {
+    TB_ANIM_EXPAND         = 0,
+    TB_ANIM_COLLAPSE1      = 1,
+    TB_ANIM_COLLAPSE2_26H2 = 2,
+    TB_ANIM_SLOT_COUNT     = 3
 };
 
 struct CallSitePatch {
@@ -971,99 +975,132 @@ struct CallSitePatch {
     LONG  hookDisp;
 };
 
-static PFN_SharedAnimGetter    Orig_TaskbarExpandAnimation   = NULL;
-static PFN_SharedAnimGetter    Orig_TaskbarCollapseAnimation = NULL;
-static BYTE*                   g_tbRelayPage                 = NULL;
-static CallSitePatch           g_expandCallPatches[4];
-static int                     g_expandCallPatchCount        = 0;
-static CallSitePatch           g_collapseCallPatches[4];
-static int                     g_collapseCallPatchCount      = 0;
-static bool                    g_tbAnimCallsPatched          = false;
+static PFN_SharedAnimGetter                               g_origAnimGetter[TB_ANIM_SLOT_COUNT]     = { NULL, NULL, NULL };
+static BYTE*                                              g_tbRelayPage                            = NULL;
+static CallSitePatch                                      g_animCallPatches[TB_ANIM_SLOT_COUNT][8];
+static int                                                g_animCallPatchCount[TB_ANIM_SLOT_COUNT] = { 0, 0, 0 };
+static bool                                               g_tbAnimCallsPatched                     = false;
 
-static RawComObj_KeyFrameAnim* g_cachedExpandKeyFrame        = NULL;
-static LONGLONG                g_origExpandDuration          = 0;
-static RawComObj_KeyFrameAnim* g_cachedCollapseKeyFrame      = NULL;
-static LONGLONG                g_origCollapseDuration        = 0;
+static ABI::Windows::UI::Composition::IKeyFrameAnimation* g_cachedKeyFrame[TB_ANIM_SLOT_COUNT]     = { NULL, NULL, NULL };
+static LONGLONG                                           g_origAnimDuration[TB_ANIM_SLOT_COUNT]   = { 0, 0, 0 };
+static LONGLONG                                           g_origAnimDelay[TB_ANIM_SLOT_COUNT]      = { 0, 0, 0 };
+static bool                                               g_origAnimDelaySaved[TB_ANIM_SLOT_COUNT] = { false, false, false };
 
-static void ApplyKeyFrameAnimDuration(void* rawAbiObj, bool isExpand, bool wantInstant) {
-    if (!rawAbiObj) return;
-    RawComObj_KeyFrameAnim* unk = (RawComObj_KeyFrameAnim*)rawAbiObj;
-    if (!unk->lpVtbl || !unk->lpVtbl->QueryInterface) return;
+static LONGLONG GetConfiguredTaskbarAnimTicks() {
+    // Minimum allowed Duration for Windows.UI.Composition.KeyFrameAnimation is 1.0 ms (10,000 * 100ns ticks).
+    int ms = g_cfg.taskbarAnimMs;
+    if (ms <= 1) return 10000LL;
+    if (ms > 500) ms = 500;
+    return (LONGLONG)ms * 10000LL;
+}
 
-    RawComObj_KeyFrameAnim* kf = NULL;
-    if (FAILED(unk->lpVtbl->QueryInterface(unk, &kIID_IKeyFrameAnimation, (void**)&kf)) || !kf) {
+static LONGLONG GetFallbackStockAnimTicks(int slot) {
+    return (slot == TB_ANIM_EXPAND) ? 3666666LL : 1416666LL;
+}
+
+static void ApplyKeyFrameAnimSpeed(void* rawAbiObj, int slot, bool wantFast) {
+    if (!rawAbiObj || slot < 0 || slot >= TB_ANIM_SLOT_COUNT) return;
+    IUnknown* unk = (IUnknown*)rawAbiObj;
+
+    ABI::Windows::UI::Composition::IKeyFrameAnimation* kf = NULL;
+    if (FAILED(unk->QueryInterface(__uuidof(ABI::Windows::UI::Composition::IKeyFrameAnimation), (void**)&kf)) || !kf) {
         return;
     }
 
-    LONGLONG curTicks = 0;
-    if (SUCCEEDED(kf->lpVtbl->get_Duration(kf, &curTicks))) {
-        const LONGLONG kInstantTicks = 10000LL; // 1.0 ms (Windows.UI.Composition minimum allowed Duration)
-        if (isExpand) {
-            if (g_origExpandDuration == 0 && curTicks > kInstantTicks) {
-                g_origExpandDuration = curTicks;
-            }
-            if (!g_cachedExpandKeyFrame) {
-                kf->lpVtbl->AddRef(kf);
-                g_cachedExpandKeyFrame = kf;
-            }
-            LONGLONG target = wantInstant ? kInstantTicks : (g_origExpandDuration > 0 ? g_origExpandDuration : 36666666LL);
-            if (curTicks != target) {
-                kf->lpVtbl->put_Duration(kf, target);
-            }
-        } else {
-            if (g_origCollapseDuration == 0 && curTicks > kInstantTicks) {
-                g_origCollapseDuration = curTicks;
-            }
-            if (!g_cachedCollapseKeyFrame) {
-                kf->lpVtbl->AddRef(kf);
-                g_cachedCollapseKeyFrame = kf;
-            }
-            LONGLONG target = wantInstant ? kInstantTicks : (g_origCollapseDuration > 0 ? g_origCollapseDuration : 14166666LL);
-            if (curTicks != target) {
-                kf->lpVtbl->put_Duration(kf, target);
-            }
+    LONGLONG fastTicks = GetConfiguredTaskbarAnimTicks();
+
+    ABI::Windows::Foundation::TimeSpan curDur = { 0 };
+    if (SUCCEEDED(kf->get_Duration(&curDur))) {
+        if (g_origAnimDuration[slot] == 0 && curDur.Duration > fastTicks && curDur.Duration >= 500000LL) {
+            g_origAnimDuration[slot] = curDur.Duration;
+        }
+        LONGLONG targetDur = wantFast
+            ? fastTicks
+            : (g_origAnimDuration[slot] > 0 ? g_origAnimDuration[slot] : GetFallbackStockAnimTicks(slot));
+        if (curDur.Duration != targetDur) {
+            ABI::Windows::Foundation::TimeSpan newDur;
+            newDur.Duration = targetDur;
+            kf->put_Duration(newDur);
         }
     }
-    kf->lpVtbl->Release(kf);
+
+    ABI::Windows::Foundation::TimeSpan curDelay = { 0 };
+    if (SUCCEEDED(kf->get_DelayTime(&curDelay))) {
+        if (!g_origAnimDelaySaved[slot]) {
+            g_origAnimDelay[slot]      = curDelay.Duration;
+            g_origAnimDelaySaved[slot] = true;
+        }
+        LONGLONG targetDelay = wantFast ? 0LL : g_origAnimDelay[slot];
+        if (curDelay.Duration != targetDelay) {
+            ABI::Windows::Foundation::TimeSpan newDelay;
+            newDelay.Duration = targetDelay;
+            kf->put_DelayTime(newDelay);
+        }
+    }
+
+    if (g_cachedKeyFrame[slot] != kf) {
+        if (g_cachedKeyFrame[slot]) {
+            g_cachedKeyFrame[slot]->Release();
+        }
+        kf->AddRef();
+        g_cachedKeyFrame[slot] = kf;
+    }
+
+    kf->Release();
 }
 
-static void SyncCachedTaskbarKeyFrameDurations(bool wantInstant, bool releaseRefs) {
-    if (g_cachedExpandKeyFrame) {
-        if (g_origExpandDuration > 0) {
-            g_cachedExpandKeyFrame->lpVtbl->put_Duration(g_cachedExpandKeyFrame, wantInstant ? 10000LL : g_origExpandDuration);
+static void SyncCachedTaskbarKeyFrameDurations(bool wantFast, bool releaseRefs) {
+    LONGLONG fastTicks = GetConfiguredTaskbarAnimTicks();
+    for (int s = 0; s < TB_ANIM_SLOT_COUNT; ++s) {
+        ABI::Windows::UI::Composition::IKeyFrameAnimation* kf = g_cachedKeyFrame[s];
+        if (!kf) continue;
+
+        LONGLONG targetDur = wantFast
+            ? fastTicks
+            : (g_origAnimDuration[s] > 0 ? g_origAnimDuration[s] : GetFallbackStockAnimTicks(s));
+        ABI::Windows::Foundation::TimeSpan durSpan;
+        durSpan.Duration = targetDur;
+        kf->put_Duration(durSpan);
+
+        if (g_origAnimDelaySaved[s] || wantFast) {
+            ABI::Windows::Foundation::TimeSpan delaySpan;
+            delaySpan.Duration = wantFast ? 0LL : g_origAnimDelay[s];
+            kf->put_DelayTime(delaySpan);
         }
+
         if (releaseRefs) {
-            g_cachedExpandKeyFrame->lpVtbl->Release(g_cachedExpandKeyFrame);
-            g_cachedExpandKeyFrame = NULL;
-        }
-    }
-    if (g_cachedCollapseKeyFrame) {
-        if (g_origCollapseDuration > 0) {
-            g_cachedCollapseKeyFrame->lpVtbl->put_Duration(g_cachedCollapseKeyFrame, wantInstant ? 10000LL : g_origCollapseDuration);
-        }
-        if (releaseRefs) {
-            g_cachedCollapseKeyFrame->lpVtbl->Release(g_cachedCollapseKeyFrame);
-            g_cachedCollapseKeyFrame = NULL;
+            kf->Release();
+            g_cachedKeyFrame[s] = NULL;
         }
     }
 }
 
-static void** WINAPI Hook_TaskbarExpandAnimation(void* pThis, void** retPair) {
-    if (!Orig_TaskbarExpandAnimation) return retPair;
-    void** ret = Orig_TaskbarExpandAnimation(pThis, retPair);
+static void** WINAPI Hook_TaskbarAnimSlot0(void* pThis, void** retPair) {
+    if (!g_origAnimGetter[0]) return retPair;
+    void** ret = g_origAnimGetter[0](pThis, retPair);
     if (ret && ret[0]) {
         bool wantFast = (!g_shuttingDown && g_cfg.enabled && g_cfg.fastTaskbar);
-        ApplyKeyFrameAnimDuration(ret[0], true, wantFast);
+        ApplyKeyFrameAnimSpeed(ret[0], 0, wantFast);
     }
     return ret;
 }
 
-static void** WINAPI Hook_TaskbarCollapseAnimation(void* pThis, void** retPair) {
-    if (!Orig_TaskbarCollapseAnimation) return retPair;
-    void** ret = Orig_TaskbarCollapseAnimation(pThis, retPair);
+static void** WINAPI Hook_TaskbarAnimSlot1(void* pThis, void** retPair) {
+    if (!g_origAnimGetter[1]) return retPair;
+    void** ret = g_origAnimGetter[1](pThis, retPair);
     if (ret && ret[0]) {
         bool wantFast = (!g_shuttingDown && g_cfg.enabled && g_cfg.fastTaskbar);
-        ApplyKeyFrameAnimDuration(ret[0], false, wantFast);
+        ApplyKeyFrameAnimSpeed(ret[0], 1, wantFast);
+    }
+    return ret;
+}
+
+static void** WINAPI Hook_TaskbarAnimSlot2(void* pThis, void** retPair) {
+    if (!g_origAnimGetter[2]) return retPair;
+    void** ret = g_origAnimGetter[2](pThis, retPair);
+    if (ret && ret[0]) {
+        bool wantFast = (!g_shuttingDown && g_cfg.enabled && g_cfg.fastTaskbar);
+        ApplyKeyFrameAnimSpeed(ret[0], 2, wantFast);
     }
     return ret;
 }
@@ -1106,23 +1143,23 @@ static bool WindowHasAll4GuidDwords(const BYTE* p, size_t windowLen, const DWORD
     return true;
 }
 
-static BYTE* FindSharedAnimFnAndCallSites(BYTE* textStart, size_t textSize, const DWORD guidWords[4], CallSitePatch outPatches[4], int& outCount) {
+static BYTE* FindSharedAnimFnAndCallSites(BYTE* textStart, size_t textSize, const DWORD guidWords[4], CallSitePatch outPatches[8], int& outCount) {
     outCount = 0;
-    if (textSize < 128) return NULL;
+    if (textSize < 256) return NULL;
 
     BYTE* guidAnchor = NULL;
-    for (size_t i = 0; i + 44 <= textSize; ++i) {
-        if (WindowHasAll4GuidDwords(textStart + i, 44, guidWords)) {
+    for (size_t i = 0; i + 64 <= textSize; ++i) {
+        if (WindowHasAll4GuidDwords(textStart + i, 64, guidWords)) {
             guidAnchor = textStart + i;
             break;
         }
     }
     if (!guidAnchor) return NULL;
 
-    // Walk backward up to 96 bytes for candidate function entry points (preceded by int3 0xCC or ret 0xC3)
+    // Walk backward up to 192 bytes for candidate function entry points (preceded by int3 0xCC or ret 0xC3)
     // and verify that at least one direct E8 <disp32> call in .text targets that exact entry address.
     size_t anchorOff = (size_t)(guidAnchor - textStart);
-    size_t minOff = (anchorOff > 96) ? (anchorOff - 96) : 0;
+    size_t minOff = (anchorOff > 192) ? (anchorOff - 192) : 0;
 
     for (size_t candOff = anchorOff; candOff > minOff; --candOff) {
         BYTE prev = textStart[candOff - 1];
@@ -1135,7 +1172,7 @@ static BYTE* FindSharedAnimFnAndCallSites(BYTE* textStart, size_t textSize, cons
                 LONG disp = *(const LONG*)(textStart + p + 1);
                 BYTE* dest = (textStart + p) + 5 + (INT_PTR)disp;
                 if (dest == candFn) {
-                    if (hits < 4) {
+                    if (hits < 8) {
                         outPatches[hits].callInstr = textStart + p;
                         outPatches[hits].origDisp  = disp;
                         outPatches[hits].hookDisp  = 0;
@@ -1144,7 +1181,7 @@ static BYTE* FindSharedAnimFnAndCallSites(BYTE* textStart, size_t textSize, cons
                 }
             }
         }
-        if (hits > 0 && hits <= 4) {
+        if (hits > 0 && hits <= 8) {
             outCount = hits;
             return candFn;
         }
@@ -1156,20 +1193,14 @@ static bool PatchOrRestoreTaskbarViewAnimations(HMODULE hView, bool restore) {
     if (!hView) return false;
     if (restore) {
         if (g_tbAnimCallsPatched) {
-            for (int i = 0; i < g_expandCallPatchCount; ++i) {
-                DWORD oldProt = 0;
-                if (VirtualProtect(g_expandCallPatches[i].callInstr + 1, sizeof(LONG), PAGE_EXECUTE_READWRITE, &oldProt)) {
-                    InterlockedExchange((volatile LONG*)(g_expandCallPatches[i].callInstr + 1), g_expandCallPatches[i].origDisp);
-                    VirtualProtect(g_expandCallPatches[i].callInstr + 1, sizeof(LONG), oldProt, &oldProt);
-                    FlushInstructionCache(GetCurrentProcess(), g_expandCallPatches[i].callInstr, 5);
-                }
-            }
-            for (int i = 0; i < g_collapseCallPatchCount; ++i) {
-                DWORD oldProt = 0;
-                if (VirtualProtect(g_collapseCallPatches[i].callInstr + 1, sizeof(LONG), PAGE_EXECUTE_READWRITE, &oldProt)) {
-                    InterlockedExchange((volatile LONG*)(g_collapseCallPatches[i].callInstr + 1), g_collapseCallPatches[i].origDisp);
-                    VirtualProtect(g_collapseCallPatches[i].callInstr + 1, sizeof(LONG), oldProt, &oldProt);
-                    FlushInstructionCache(GetCurrentProcess(), g_collapseCallPatches[i].callInstr, 5);
+            for (int s = 0; s < TB_ANIM_SLOT_COUNT; ++s) {
+                for (int i = 0; i < g_animCallPatchCount[s]; ++i) {
+                    DWORD oldProt = 0;
+                    if (VirtualProtect(g_animCallPatches[s][i].callInstr + 1, sizeof(LONG), PAGE_EXECUTE_READWRITE, &oldProt)) {
+                        InterlockedExchange((volatile LONG*)(g_animCallPatches[s][i].callInstr + 1), g_animCallPatches[s][i].origDisp);
+                        VirtualProtect(g_animCallPatches[s][i].callInstr + 1, sizeof(LONG), oldProt, &oldProt);
+                        FlushInstructionCache(GetCurrentProcess(), g_animCallPatches[s][i].callInstr, 5);
+                    }
                 }
             }
             g_tbAnimCallsPatched = false;
@@ -1200,67 +1231,65 @@ static bool PatchOrRestoreTaskbarViewAnimations(HMODULE hView, bool restore) {
     }
     if (!textStart || textSize < 1024) return false;
 
-    static const DWORD kExpandGuid[4]   = { 0xE23DD66Bu, 0x447ED21Cu, 0x9E363A85u, 0xE7021DA2u };
-    static const DWORD kCollapseGuid[4] = { 0xB7A6330Eu, 0x4362560Au, 0x67DEF798u, 0x1D078C6Fu };
+    static const DWORD kSlotGuids[TB_ANIM_SLOT_COUNT][4] = {
+        { 0xE23DD66Bu, 0x447ED21Cu, 0x9E363A85u, 0xE7021DA2u }, // Expand (22H2-26H2)
+        { 0xB7A6330Eu, 0x4362560Au, 0x67DEF798u, 0x1D078C6Fu }, // Collapse #1 (22H2-26H2)
+        { 0x4598F99Eu, 0x42FC7CC9u, 0xB05863A0u, 0xB10E7B12u }  // Collapse #2 (26H2 ShyTaskbar)
+    };
+    static const PFN_SharedAnimGetter kSlotDetours[TB_ANIM_SLOT_COUNT] = {
+        &Hook_TaskbarAnimSlot0,
+        &Hook_TaskbarAnimSlot1,
+        &Hook_TaskbarAnimSlot2
+    };
 
-    if (!Orig_TaskbarExpandAnimation && !Orig_TaskbarCollapseAnimation) {
-        BYTE* fnExp = FindSharedAnimFnAndCallSites(textStart, textSize, kExpandGuid, g_expandCallPatches, g_expandCallPatchCount);
-        BYTE* fnCol = FindSharedAnimFnAndCallSites(textStart, textSize, kCollapseGuid, g_collapseCallPatches, g_collapseCallPatchCount);
-        if (!fnExp && !fnCol) return false;
+    if (!g_origAnimGetter[0] && !g_origAnimGetter[1] && !g_origAnimGetter[2]) {
+        bool foundAny = false;
+        BYTE* foundFns[TB_ANIM_SLOT_COUNT] = { NULL, NULL, NULL };
+        for (int s = 0; s < TB_ANIM_SLOT_COUNT; ++s) {
+            foundFns[s] = FindSharedAnimFnAndCallSites(textStart, textSize, kSlotGuids[s], g_animCallPatches[s], g_animCallPatchCount[s]);
+            if (foundFns[s]) foundAny = true;
+        }
+        if (!foundAny) return false;
 
         if (!g_tbRelayPage) {
             g_tbRelayPage = AllocRelayPageNearModule(baseAddr);
             if (!g_tbRelayPage) return false;
 
-            // Relay 0 at +0: FF 25 00 00 00 00 <Hook_TaskbarExpandAnimation>
-            g_tbRelayPage[0] = 0xFF; g_tbRelayPage[1] = 0x25;
-            *(DWORD*)(g_tbRelayPage + 2) = 0;
-            *(ULONG_PTR*)(g_tbRelayPage + 6) = (ULONG_PTR)&Hook_TaskbarExpandAnimation;
-
-            // Relay 1 at +16: FF 25 00 00 00 00 <Hook_TaskbarCollapseAnimation>
-            g_tbRelayPage[16] = 0xFF; g_tbRelayPage[17] = 0x25;
-            *(DWORD*)(g_tbRelayPage + 18) = 0;
-            *(ULONG_PTR*)(g_tbRelayPage + 22) = (ULONG_PTR)&Hook_TaskbarCollapseAnimation;
+            for (int s = 0; s < TB_ANIM_SLOT_COUNT; ++s) {
+                BYTE* slotStub = g_tbRelayPage + (s * 16);
+                // FF 25 00 00 00 00 <64-bit target>
+                slotStub[0] = 0xFF;
+                slotStub[1] = 0x25;
+                *(DWORD*)(slotStub + 2) = 0;
+                *(ULONG_PTR*)(slotStub + 6) = (ULONG_PTR)kSlotDetours[s];
+            }
 
             DWORD oldProt = 0;
             VirtualProtect(g_tbRelayPage, 0x1000, PAGE_EXECUTE_READ, &oldProt);
-            FlushInstructionCache(GetCurrentProcess(), g_tbRelayPage, 32);
+            FlushInstructionCache(GetCurrentProcess(), g_tbRelayPage, TB_ANIM_SLOT_COUNT * 16);
         }
 
-        Orig_TaskbarExpandAnimation   = (PFN_SharedAnimGetter)fnExp;
-        Orig_TaskbarCollapseAnimation = (PFN_SharedAnimGetter)fnCol;
+        for (int s = 0; s < TB_ANIM_SLOT_COUNT; ++s) {
+            g_origAnimGetter[s] = (PFN_SharedAnimGetter)foundFns[s];
+        }
     }
 
-    BYTE* relayExp = g_tbRelayPage;
-    BYTE* relayCol = g_tbRelayPage + 16;
     bool patchedAny = false;
+    const INT_PTR kMinRel32 = -((INT_PTR)0x7FFFFFFFLL) - 1;
+    const INT_PTR kMaxRel32 =  ((INT_PTR)0x7FFFFFFFLL);
 
-    if (Orig_TaskbarExpandAnimation && relayExp) {
-        for (int i = 0; i < g_expandCallPatchCount; ++i) {
-            INT_PTR rel = (INT_PTR)relayExp - (INT_PTR)(g_expandCallPatches[i].callInstr + 5);
-            if (rel >= (INT_PTR)0xFFFFFFFF80000000LL && rel <= (INT_PTR)0x7FFFFFFFLL) {
-                g_expandCallPatches[i].hookDisp = (LONG)rel;
+    for (int s = 0; s < TB_ANIM_SLOT_COUNT; ++s) {
+        if (!g_origAnimGetter[s] || !g_tbRelayPage) continue;
+        BYTE* relayStub = g_tbRelayPage + (s * 16);
+        for (int i = 0; i < g_animCallPatchCount[s]; ++i) {
+            INT_PTR rel = (INT_PTR)relayStub - (INT_PTR)(g_animCallPatches[s][i].callInstr + 5);
+            if (rel >= kMinRel32 && rel <= kMaxRel32) {
+                g_animCallPatches[s][i].hookDisp = (LONG)rel;
                 DWORD oldProt = 0;
-                if (VirtualProtect(g_expandCallPatches[i].callInstr + 1, sizeof(LONG), PAGE_EXECUTE_READWRITE, &oldProt)) {
-                    InterlockedExchange((volatile LONG*)(g_expandCallPatches[i].callInstr + 1), g_expandCallPatches[i].hookDisp);
-                    VirtualProtect(g_expandCallPatches[i].callInstr + 1, sizeof(LONG), oldProt, &oldProt);
-                    FlushInstructionCache(GetCurrentProcess(), g_expandCallPatches[i].callInstr, 5);
-                    patchedAny = true;
-                }
-            }
-        }
-    }
-
-    if (Orig_TaskbarCollapseAnimation && relayCol) {
-        for (int i = 0; i < g_collapseCallPatchCount; ++i) {
-            INT_PTR rel = (INT_PTR)relayCol - (INT_PTR)(g_collapseCallPatches[i].callInstr + 5);
-            if (rel >= (INT_PTR)0xFFFFFFFF80000000LL && rel <= (INT_PTR)0x7FFFFFFFLL) {
-                g_collapseCallPatches[i].hookDisp = (LONG)rel;
-                DWORD oldProt = 0;
-                if (VirtualProtect(g_collapseCallPatches[i].callInstr + 1, sizeof(LONG), PAGE_EXECUTE_READWRITE, &oldProt)) {
-                    InterlockedExchange((volatile LONG*)(g_collapseCallPatches[i].callInstr + 1), g_collapseCallPatches[i].hookDisp);
-                    VirtualProtect(g_collapseCallPatches[i].callInstr + 1, sizeof(LONG), oldProt, &oldProt);
-                    FlushInstructionCache(GetCurrentProcess(), g_collapseCallPatches[i].callInstr, 5);
+                if (VirtualProtect(g_animCallPatches[s][i].callInstr + 1, sizeof(LONG), PAGE_EXECUTE_READWRITE, &oldProt)) {
+                    InterlockedExchange((volatile LONG*)(g_animCallPatches[s][i].callInstr + 1), g_animCallPatches[s][i].hookDisp);
+                    VirtualProtect(g_animCallPatches[s][i].callInstr + 1, sizeof(LONG), oldProt, &oldProt);
+                    FlushInstructionCache(GetCurrentProcess(), g_animCallPatches[s][i].callInstr, 5);
                     patchedAny = true;
                 }
             }
@@ -1274,6 +1303,14 @@ static bool PatchOrRestoreTaskbarViewAnimations(HMODULE hView, bool restore) {
     return patchedAny;
 }
 #endif
+
+static void AddUniqueHookPair(HookPair* pairs, size_t& count, size_t maxCount, FARPROC target, FARPROC detour) {
+    if (!target || !detour || count >= maxCount) return;
+    for (size_t i = 0; i < count; ++i) {
+        if (pairs[i].target == target) return;
+    }
+    pairs[count++] = { target, detour };
+}
 
 static bool PatchExplorerSingleModuleTimingIAT(HMODULE hMod, bool restore, bool includeSpiAnim) {
     if (!hMod || hMod == g_hSelf) return false;
@@ -1289,14 +1326,18 @@ static bool PatchExplorerSingleModuleTimingIAT(HMODULE hMod, bool restore, bool 
     IMAGE_DATA_DIRECTORY impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (impDir.VirtualAddress == 0 || impDir.Size == 0) return false;
 
-    HookPair pairs[5];
+    HookPair pairs[12];
     size_t pairCount = 0;
-    pairs[pairCount++] = { (FARPROC)Real_SetTimer,             (FARPROC)Hook_ExplorerSetTimer             };
-    pairs[pairCount++] = { (FARPROC)Real_TrackMouseEvent,      (FARPROC)Hook_ExplorerTrackMouseEvent      };
-    pairs[pairCount++] = { (FARPROC)Real_SetThreadpoolTimer,   (FARPROC)Hook_ExplorerSetThreadpoolTimer   };
-    pairs[pairCount++] = { (FARPROC)Real_SetThreadpoolTimerEx, (FARPROC)Hook_ExplorerSetThreadpoolTimerEx };
+    AddUniqueHookPair(pairs, pairCount, 12, (FARPROC)Real_SetTimer,               (FARPROC)Hook_ExplorerSetTimer);
+    AddUniqueHookPair(pairs, pairCount, 12, (FARPROC)Real_TrackMouseEvent,        (FARPROC)Hook_ExplorerTrackMouseEvent);
+    AddUniqueHookPair(pairs, pairCount, 12, (FARPROC)Real_SetThreadpoolTimer,     (FARPROC)Hook_ExplorerSetThreadpoolTimer);
+    AddUniqueHookPair(pairs, pairCount, 12, (FARPROC)Real_SetThreadpoolTimerKB,   (FARPROC)Hook_ExplorerSetThreadpoolTimer);
+    AddUniqueHookPair(pairs, pairCount, 12, (FARPROC)Real_SetThreadpoolTimerNt,   (FARPROC)Hook_ExplorerSetThreadpoolTimer);
+    AddUniqueHookPair(pairs, pairCount, 12, (FARPROC)Real_SetThreadpoolTimerEx,   (FARPROC)Hook_ExplorerSetThreadpoolTimerEx);
+    AddUniqueHookPair(pairs, pairCount, 12, (FARPROC)Real_SetThreadpoolTimerExKB, (FARPROC)Hook_ExplorerSetThreadpoolTimerEx);
+    AddUniqueHookPair(pairs, pairCount, 12, (FARPROC)Real_SetThreadpoolTimerExNt, (FARPROC)Hook_ExplorerSetThreadpoolTimerEx);
     if (includeSpiAnim || restore) {
-        pairs[pairCount++] = { (FARPROC)Real_SystemParametersInfoW, (FARPROC)Hook_TaskbarSystemParametersInfoW };
+        AddUniqueHookPair(pairs, pairCount, 12, (FARPROC)Real_SystemParametersInfoW, (FARPROC)Hook_TaskbarSystemParametersInfoW);
     }
 
     bool anyHit = false;
@@ -1347,7 +1388,7 @@ static void PatchOrRestoreExplorerTaskbarIAT(bool restore) {
         bool viewOk = PatchExplorerSingleModuleTimingIAT(hView, restore, false);
 #ifdef _WIN64
         bool animOk = PatchOrRestoreTaskbarViewAnimations(hView, restore);
-        viewOk = viewOk && animOk;
+        viewOk = animOk || viewOk;
 #endif
         if (viewOk && !restore) {
             InterlockedExchange(&g_expTaskbarViewDone, 1);
@@ -1406,8 +1447,15 @@ static BOOL CALLBACK InitProcessOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     }
     HMODULE hKernelBase = GetModuleHandleW(L"kernelbase.dll");
     if (hKernelBase) {
-        if (!Real_SetThreadpoolTimer)   Real_SetThreadpoolTimer   = (PFN_SetThreadpoolTimer)GetProcAddress(hKernelBase, "SetThreadpoolTimer");
-        if (!Real_SetThreadpoolTimerEx) Real_SetThreadpoolTimerEx = (PFN_SetThreadpoolTimerEx)GetProcAddress(hKernelBase, "SetThreadpoolTimerEx");
+        Real_SetThreadpoolTimerKB   = (PFN_SetThreadpoolTimer)GetProcAddress(hKernelBase, "SetThreadpoolTimer");
+        Real_SetThreadpoolTimerExKB = (PFN_SetThreadpoolTimerEx)GetProcAddress(hKernelBase, "SetThreadpoolTimerEx");
+        if (!Real_SetThreadpoolTimer)   Real_SetThreadpoolTimer   = Real_SetThreadpoolTimerKB;
+        if (!Real_SetThreadpoolTimerEx) Real_SetThreadpoolTimerEx = Real_SetThreadpoolTimerExKB;
+    }
+    HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+    if (hNtdll) {
+        Real_SetThreadpoolTimerNt   = (PFN_SetThreadpoolTimer)GetProcAddress(hNtdll, "TpSetTimer");
+        Real_SetThreadpoolTimerExNt = (PFN_SetThreadpoolTimerEx)GetProcAddress(hNtdll, "TpSetTimerEx");
     }
     if (hUser32) {
         Real_EnumDisplayMonitors = (PFN_EnumDisplayMonitors)GetProcAddress(hUser32, "EnumDisplayMonitors");
@@ -1726,7 +1774,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         RemovePropW(hwnd, L"SSM_MoveTick");
         RemovePropW(hwnd, L"SSM_MoveCol");
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
-        RemovePropW(hwnd, L"SSM_Sub10");
+        RemovePropW(hwnd, L"SSM_Sub11");
         UnregisterSubclassedHwnd(hwnd);
         return 0;
     }
@@ -1741,7 +1789,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
     if (uMsg == WM_NCDESTROY) {
         LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
-        RemovePropW(hwnd, L"SSM_Sub10");
+        RemovePropW(hwnd, L"SSM_Sub11");
         UnregisterSubclassedHwnd(hwnd);
         return lr;
     }
@@ -2131,7 +2179,7 @@ static void RefreshMaximizedBounds(HWND hwnd) {
 
 static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
     if (g_shuttingDown || !fnSetWindowSubclass || !hwnd) return;
-    if (GetPropW(hwnd, L"SSM_Sub10")) {
+    if (GetPropW(hwnd, L"SSM_Sub11")) {
         if (refreshNow) RefreshMaximizedBounds(hwnd);
         return;
     }
@@ -2139,7 +2187,7 @@ static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
     if (GetWindowThreadProcessId(hwnd, NULL) != GetCurrentThreadId()) return;
 
     if (fnSetWindowSubclass(hwnd, SubclassProc, kSubclassId, 0)) {
-        SetPropW(hwnd, L"SSM_Sub10", (HANDLE)1);
+        SetPropW(hwnd, L"SSM_Sub11", (HANDLE)1);
         if (IsWindowVisible(hwnd)) {
             SetPropW(hwnd, L"SSM_InitPos", (HANDLE)1);
         }
@@ -2164,7 +2212,7 @@ static void DetachCurrentThreadSubclasses() {
             RemovePropW(h, L"SSM_MoveTick");
             RemovePropW(h, L"SSM_MoveCol");
             fnRemoveWindowSubclass(h, SubclassProc, kSubclassId);
-            RemovePropW(h, L"SSM_Sub10");
+            RemovePropW(h, L"SSM_Sub11");
             g_subHwnds[i] = NULL;
         }
     }
@@ -2203,6 +2251,9 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK CallWndProcHook(int nCode, WPA
             if (InterlockedCompareExchange(&g_shuttingDown, 0, 1) == 1) {
                 LoadConfig();
                 RepatchLoadedModulesOnReattach();
+            } else if (g_isExplorer && g_cfg.enabled && g_cfg.fastTaskbar) {
+                LoadConfig();
+                PatchOrRestoreExplorerTaskbarIAT(false);
             }
             if (cwp->hwnd) EnsureWindowSubclassed(cwp->hwnd, true);
             return CallNextHookEx(NULL, nCode, wParam, lParam);
