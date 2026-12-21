@@ -5,7 +5,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4)](https://github.com/phantomabid/SurroundSplit)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2ea44f)](LICENSE)
 
-**Spanned Windows Taskbar + Zero-Spill Per-Monitor Maximize, YouTube/`F11` Fullscreen, Live Inner-Bezel Aero-Snap, Quarter Tiling & Native Settings Dashboard for NVIDIA Surround on Windows 10 & 11.**
+**Spanned Windows Taskbar + Zero-Spill Per-Monitor Maximize, YouTube/`F11` Fullscreen, 100% Native Windows 11 Snap (Zero Custom Drag-Snap), Quarter Tiling & Native Settings Dashboard for NVIDIA Surround on Windows 10 & 11.**
 
 <p align="center">
   <img src="screenshot-dashboard.png" alt="SurroundSplit v2.0.1 Settings & Multi-Monitor Dashboard" width="700">
@@ -17,7 +17,7 @@ NVIDIA Surround combines two, three, or four physical displays into a single GPU
 2. **Maximizing Spans Across Every Monitor**: Clicking Maximize stretches windows across `3840px` / `5760px` instead of maximizing onto the single physical monitor you are working on.
 3. **10-Pixel Border Overhang Across Bezels**: Naive window-resizing scripts leak `8–10px` of `WS_THICKFRAME` border onto the adjacent monitor or draw duplicate titlebar buttons.
 4. **YouTube Fullscreen & `F11` Span All Monitors**: Browsers query `MonitorFromWindow` / `GetMonitorInfoW`, so fullscreen video stretches right across physical monitor bezels.
-5. **No Inner-Bezel Aero Snap & Bezel-Sliced Popups**: Windows cannot Aero-Snap at your center physical bezel (`x = 1920`), and new dialogs/installers spawn sliced right down the middle of two monitors.
+5. **Bezel-Sliced Popups & Native Snap Conflicts**: New dialogs/installers spawn sliced right down the middle of two monitors, and custom snap overlays interfere with native Windows 11 Snap.
 
 **SurroundSplit** fixes all five natively in **~250 KB of zero-dependency Win32 C++ (`x64` + `x86`)**.
 
@@ -29,7 +29,7 @@ NVIDIA Surround combines two, three, or four physical displays into a single GPU
 - **Native Win32 Settings Dashboard & Live Monitor Map**: Double-click the SurroundSplit tray icon (or run `Configure.bat`) to inspect a real-time GDI diagram of all connected displays, virtual Surround columns, taskbar health, and live toggles—no external runtimes or Notepad edits required.
 - **True Single-Monitor `WS_MAXIMIZE` with Zero Flash & Zero Bezel Spill**: Subclasses `WM_GETMINMAXINFO`, `WM_WINDOWPOSCHANGING`, and `WM_NCCALCSIZE` in-process so windows maximize instantaneously onto **one physical monitor** with native `❐` Restore state, top-edge tab clicking, zero `10px` border bleed across seams, and `1px` Auto-Hide Taskbar wake support.
 - **Single-Monitor YouTube Fullscreen & `F11`**: Virtualizes `user32.dll` and `shcore.dll` monitor APIs inside GUI apps (leaving `explorer.exe`'s desktop and taskbar untouched) so YouTube `⛶` and `F11` fill one physical monitor cleanly.
-- **Live Windows 11 Aero-Snap Preview & Inner-Bezel Mouse Drag-Snap**: **v2.2.0** defaults to **100% Native Windows 11 Snap Only** (`SeamDragSnap=0`) so Windows 11 **Snap Layouts**, **Top Snap Bar**, **Snap Assist**, **Joint Resize**, and **Top-Edge Single-Monitor Maximize** run with zero overlapping previews or conflicts, with an optional **Inner Bezel Seam Pause Only** mode (`SeamDragSnap=2`, **150ms** hold at the center bezel seam).
+- **100% Pure Native Windows 11 Snap (Zero Custom Snap Code)**: As of **v2.3.0**, SurroundSplit has **zero custom drag-snap, inner-bezel pause, or preview overlay code**. Windows 11 **Snap Layouts**, **Top Snap Bar**, **Snap Assist**, and **Joint Resize** run 100% natively alongside single-monitor **Top-Edge Maximize**.
 - **Auto-Center Bezel-Split Popups**: Automatically detects newly opened apps, installers, and dialogs that spawn straddling a physical monitor seam and glides them onto your cursor's physical monitor on first show.
 - **1×2, 1×3 & 1×4 Surround Grids + Bezel Compensation (`BezelGapPx`)**: Auto-detects dual, triple, and quad Surround layouts and supports NVIDIA Bezel-Corrected resolutions.
 - **Sign-Out Safe Pinned Hook + Zero-Restart Live Upgrades**: Pins hook modules (`GET_MODULE_HANDLE_EX_FLAG_PIN`) with late shutdown ordering (`0x100`) so Windows Sign-Out/Restart never faults, while `state.ini` hot-swaps upgraded DLLs into already-open apps without signing out.
