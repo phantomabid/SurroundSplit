@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    SurroundSplit v2.1.1 — Spanned Taskbar + Zero-Spill Per-Monitor Maximize, Fullscreen, Live Seam Drag-Snap, Tiling & Settings Dashboard for NVIDIA Surround on Windows 10/11.
+    SurroundSplit v2.2.0 — Spanned Taskbar + Zero-Spill Per-Monitor Maximize, Fullscreen, Live Seam Drag-Snap, Tiling & Settings Dashboard for NVIDIA Surround on Windows 10/11.
 
 .DESCRIPTION
     All-in-one installer, compiler, NVIDIA nvsmartmax patcher, GUI/CLI configurator, and uninstaller.
@@ -212,7 +212,7 @@ function Build-SurroundSplitBinaries {
     Copy-Item -Path $dllSrc -Destination (Join-Path $OutDir "SurroundSplitDll.cpp") -Force
     Copy-Item -Path $hostSrc -Destination (Join-Path $OutDir "SurroundSplitHost.cpp") -Force
 
-    Write-Host "[*] Compiling 64-bit & 32-bit SurroundSplit v2.1.1 native binaries with MSVC ($($msvc.VsPath))..." -ForegroundColor Cyan
+    Write-Host "[*] Compiling 64-bit & 32-bit SurroundSplit v2.2.0 native binaries with MSVC ($($msvc.VsPath))..." -ForegroundColor Cyan
     & cmd.exe /c "`"$($msvc.Vc64)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit64.dll && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost64.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED"
     & cmd.exe /c "`"$($msvc.Vc32)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit32.dll && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost32.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED"
 
@@ -300,7 +300,7 @@ function Install-SurroundSplit {
     $hasPrebuilt = (-not $ForceRebuild) -and (($BinNames | Where-Object { Test-Path (Join-Path $prebuiltDir $_) }).Count -eq 4)
 
     if ($hasPrebuilt) {
-        Write-Host "[*] Installing pre-compiled SurroundSplit v2.1.1 binaries from '$prebuiltDir'..." -ForegroundColor Cyan
+        Write-Host "[*] Installing pre-compiled SurroundSplit v2.2.0 binaries from '$prebuiltDir'..." -ForegroundColor Cyan
         foreach ($b in $BinNames) {
             Copy-Item -Path (Join-Path $prebuiltDir $b) -Destination (Join-Path $InstallDir $b) -Force
         }
@@ -339,12 +339,15 @@ function Install-SurroundSplit {
         foreach ($pair in @(
             @{K="BezelGapPx"; V="0"},
             @{K="AutoFixBezelSpawns"; V="1"},
-            @{K="SeamDragSnap"; V="1"},
+            @{K="SeamDragSnap"; V="0"},
             @{K="SnapHotkeys"; V="1"}
         )) {
             if ((Get-IniValue -Path $cfgDest -Key $pair.K -Default "__MISSING__") -eq "__MISSING__") {
                 Set-IniValue -Path $cfgDest -Key $pair.K -Value $pair.V
             }
+        }
+        if ((Get-IniValue -Path $cfgDest -Key "SeamDragSnap" -Default "0") -eq "1") {
+            Set-IniValue -Path $cfgDest -Key "SeamDragSnap" -Value "0"
         }
     }
 
@@ -395,7 +398,7 @@ function Uninstall-SurroundSplit {
 
 function Show-Status {
     Write-Host ""
-    Write-Host "=== SurroundSplit v2.1.1 Status ===" -ForegroundColor Cyan
+    Write-Host "=== SurroundSplit v2.2.0 Status ===" -ForegroundColor Cyan
     $procs = @(Get-Process -Name "SurroundSplitHost64", "SurroundSplitHost32" -ErrorAction SilentlyContinue)
     if ($procs.Count -gt 0) {
         foreach ($p in $procs) {
@@ -418,7 +421,7 @@ function Show-Status {
             (Get-IniValue $cfgPath "SplitMaximize" "1"),
             (Get-IniValue $cfgPath "SplitFullscreen" "1"),
             (Get-IniValue $cfgPath "ZeroSpillBorders" "1"),
-            (Get-IniValue $cfgPath "SeamDragSnap" "1"),
+            (Get-IniValue $cfgPath "SeamDragSnap" "0"),
             (Get-IniValue $cfgPath "SnapHotkeys" "1"),
             (Get-IniValue $cfgPath "AutoFixBezelSpawns" "1"))
     }
@@ -429,7 +432,7 @@ function Open-SettingsGui {
     $hostExe = Join-Path $InstallDir "SurroundSplitHost64.exe"
     if (Test-Path $hostExe) {
         Start-Process -FilePath $hostExe -ArgumentList "--settings"
-        Write-Host "[OK] Opened SurroundSplit v2.1.1 Settings Dashboard & Live Monitor Map." -ForegroundColor Green
+        Write-Host "[OK] Opened SurroundSplit v2.2.0 Settings Dashboard & Live Monitor Map." -ForegroundColor Green
         return $true
     }
     return $false
@@ -452,7 +455,7 @@ function Invoke-ConfigureMenu {
         $sfs  = Get-IniValue $cfgPath "SplitFullscreen" "1"
         $zsp  = Get-IniValue $cfgPath "ZeroSpillBorders" "1"
         $bfx  = Get-IniValue $cfgPath "AutoFixBezelSpawns" "1"
-        $dsn  = Get-IniValue $cfgPath "SeamDragSnap" "1"
+        $dsn  = Get-IniValue $cfgPath "SeamDragSnap" "0"
         $smod = Get-IniValue $cfgPath "SpanModifier" "1"
         $mhk  = Get-IniValue $cfgPath "MoveMonitorHotkeys" "1"
         $shk  = Get-IniValue $cfgPath "SnapHotkeys" "1"
@@ -462,16 +465,17 @@ function Invoke-ConfigureMenu {
 
         $gridLabel = switch ($grid) { "2" { "Force 1x2" } "3" { "Force 1x3" } "4" { "Force 1x4" } default { "Auto-Detect (1x2/1x3/1x4)" } }
         $modLabel  = switch ($smod) { "1" { "Shift" } "2" { "Ctrl" } "3" { "Alt" } default { "Disabled" } }
+        $dsnLabel = switch ($dsn) { "2" { "Native Win11 + Inner Bezel Pause (150ms)" } default { "100% Native Windows 11 Snap Only (Zero Overlap)" } }
 
         Write-Host ""
-        Write-Host "=== SurroundSplit v2.1.1 Configuration ($cfgPath) ===" -ForegroundColor Cyan
+        Write-Host "=== SurroundSplit v2.2.0 Configuration ($cfgPath) ===" -ForegroundColor Cyan
         Write-Host "  [1] Master Enabled                         : $(if ($en -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [2] Surround Grid Layout                   : $gridLabel"
         Write-Host "  [3] Single-Monitor Maximize (WS_MAXIMIZE)  : $(if ($smax -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [4] Single-Monitor Fullscreen & F11        : $(if ($sfs -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [5] Zero-Spill Seamless Borders            : $(if ($zsp -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [6] Auto-Center Bezel-Split Popups         : $(if ($bfx -eq '1') {'ON'} else {'OFF'})"
-        Write-Host "  [7] Live Seam & Edge Mouse Drag-Snap       : $(if ($dsn -eq '1') {'ON'} else {'OFF'})"
+        Write-Host "  [7] Live Seam & Edge Mouse Drag-Snap       : $dsnLabel"
         Write-Host "  [8] Multi-Monitor Span Modifier Key        : $modLabel (+ Shift+F11 / Win+Alt+S)"
         Write-Host "  [9] Monitor Hop & Power Hotkeys            : $(if ($mhk -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [T] Half & Quarter Tiling Hotkeys          : $(if ($shk -eq '1') {'ON'} else {'OFF'})"
@@ -488,7 +492,7 @@ function Invoke-ConfigureMenu {
             "4" { Set-IniValue $cfgPath "SplitFullscreen" ($(if ($sfs -eq '1') {'0'} else {'1'})) }
             "5" { Set-IniValue $cfgPath "ZeroSpillBorders" ($(if ($zsp -eq '1') {'0'} else {'1'})) }
             "6" { Set-IniValue $cfgPath "AutoFixBezelSpawns" ($(if ($bfx -eq '1') {'0'} else {'1'})) }
-            "7" { Set-IniValue $cfgPath "SeamDragSnap" ($(if ($dsn -eq '1') {'0'} else {'1'})) }
+            "7" { Set-IniValue $cfgPath "SeamDragSnap" ($(if ($dsn -eq "2") {"0"} else {"2"})) }
             "8" { Set-IniValue $cfgPath "SpanModifier" ($(switch ($smod) { "1" {"2"} "2" {"3"} "3" {"0"} default {"1"} })) }
             "9" { Set-IniValue $cfgPath "MoveMonitorHotkeys" ($(if ($mhk -eq '1') {'0'} else {'1'})) }
             "T" { Set-IniValue $cfgPath "SnapHotkeys" ($(if ($shk -eq '1') {'0'} else {'1'})) }
@@ -552,8 +556,8 @@ switch ($Action) {
     "Menu" {
         while ($true) {
             Show-Status
-            Write-Host "=== SurroundSplit v2.1.1 Manager ===" -ForegroundColor Cyan
-            Write-Host "  [1] Install / Update SurroundSplit v2.1.1 (Disable nvsmartmax + Build/Install + Auto-Start)"
+            Write-Host "=== SurroundSplit v2.2.0 Manager ===" -ForegroundColor Cyan
+            Write-Host "  [1] Install / Update SurroundSplit v2.2.0 (Disable nvsmartmax + Build/Install + Auto-Start)"
             Write-Host "  [2] Open Settings Dashboard & Live Monitor Map"
             Write-Host "  [3] Start / Restart SurroundSplit"
             Write-Host "  [4] Stop SurroundSplit"
