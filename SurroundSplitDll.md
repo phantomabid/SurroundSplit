@@ -42,7 +42,7 @@ static const HMONITOR HMON_VIRTUAL_FULL = (HMONITOR)(ULONG_PTR)0x7FFE5350;
 static const HMONITOR HMON_VIRTUAL_COL1 = (HMONITOR)(ULONG_PTR)0x7FFE5353;
 static const HMONITOR HMON_VIRTUAL_COL2 = (HMONITOR)(ULONG_PTR)0x7FFE5354;
 static const HMONITOR HMON_VIRTUAL_COL3 = (HMONITOR)(ULONG_PTR)0x7FFE5355;
-static const UINT_PTR kSubclassId       = 0x53534D26;
+static const UINT_PTR kSubclassId       = 0x53534D27;
 static const COLORREF kPinnedBorderRgb  = RGB(0, 188, 242);
 
 static LONG MinL(LONG a, LONG b) { return (a < b) ? a : b; }
@@ -57,11 +57,10 @@ struct SplitConfig {
     bool splitFullscreen;
     bool zeroSpillBorders;
     bool autoFixBezelSpawns;
-    int  seamDragSnap;       // 0 = Off (Native Win11 only), 1 = Per-Monitor + Inner Bezels, 2 = Inner Bezel Only
     int  spanModifier;       // 0 = None, 1 = Shift, 2 = Ctrl, 3 = Alt
 };
 
-static SplitConfig g_cfg = { true, 0, 3000, 0, true, true, true, true, 1, 1 };
+static SplitConfig g_cfg = { true, 0, 3000, 0, true, true, true, true, 1 };
 static wchar_t     g_iniPath[MAX_PATH]     = { 0 };
 static wchar_t     g_exeBaseName[MAX_PATH] = { 0 };
 static bool        g_userExcluded          = false;
@@ -119,12 +118,6 @@ static volatile LONG    g_lastReloadTick   = 0;
 static UINT             g_msgAttach        = 0;
 static UINT             g_msgDetach        = 0;
 static UINT             g_msgReload        = 0;
-static UINT             g_msgSnapPreview   = 0;
-static UINT             g_msgSnapCommit    = 0;
-static RECT             g_lastPreviewRc      = { 0, 0, 0, 0 };
-static bool             g_previewActive      = false;
-static DWORD            g_seamHoverStartTick = 0;
-static int              g_seamHoverKey       = 0;
 
 static CRITICAL_SECTION g_lock;
 static bool             g_lockReady        = false;
@@ -178,8 +171,6 @@ static void LoadConfig() {
     g_cfg.splitFullscreen    = GetPrivateProfileIntW(L"General", L"SplitFullscreen", 1, g_iniPath) != 0;
     g_cfg.zeroSpillBorders   = GetPrivateProfileIntW(L"General", L"ZeroSpillBorders", 1, g_iniPath) != 0;
     g_cfg.autoFixBezelSpawns = GetPrivateProfileIntW(L"General", L"AutoFixBezelSpawns", 1, g_iniPath) != 0;
-    int rawSnap              = GetPrivateProfileIntW(L"General", L"SeamDragSnap", 0, g_iniPath);
-    g_cfg.seamDragSnap       = (rawSnap == 2) ? 2 : 0;
     g_cfg.spanModifier       = GetPrivateProfileIntW(L"General", L"SpanModifier", 1, g_iniPath);
 
     wchar_t excl[1024];
@@ -830,8 +821,6 @@ static BOOL CALLBACK InitProcessOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     g_msgAttach      = RegisterWindowMessageW(L"SurroundSplit_AttachMsg");
     g_msgDetach      = RegisterWindowMessageW(L"SurroundSplit_DetachMsg");
     g_msgReload      = RegisterWindowMessageW(L"SurroundSplit_ReloadMsg");
-    g_msgSnapPreview = RegisterWindowMessageW(L"SurroundSplit_SnapPreviewMsg");
-    g_msgSnapCommit  = RegisterWindowMessageW(L"SurroundSplit_SnapCommitMsg");
 
     HMODULE hUser32   = GetModuleHandleW(L"user32.dll");
     HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
@@ -951,7 +940,6 @@ static bool IsEligibleTopLevelWindow(HWND hwnd) {
         _wcsicmp(cls, L"MSCTFIME UI") == 0 ||
         _wcsicmp(cls, L"CicMarshalWndClass") == 0 ||
         _wcsicmp(cls, L"CicLoaderWndClass") == 0 ||
-        _wcsicmp(cls, L"SurroundSplitSnapPreview") == 0 ||
         _wcsicmp(cls, L"SurroundSplitSettingsWnd") == 0) {
         return false;
     }
@@ -981,28 +969,6 @@ static void GetWindowFramePadding(HWND hwnd, int& fx, int& fy) {
     int cxPad  = Real_GetSystemMetrics ? Real_GetSystemMetrics(SM_CXPADDEDBORDER) : GetSystemMetrics(SM_CXPADDEDBORDER);
     fx = cxSize + cxPad;
     fy = cySize + cxPad;
-}
-
-static void GetExtendedFrameMargins(HWND hwnd, int& padL, int& padT, int& padR, int& padB) {
-    RECT winRc, visRc;
-    if (GetWindowRect(hwnd, &winRc) &&
-        SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &visRc, sizeof(visRc))) &&
-        visRc.right > visRc.left && visRc.bottom > visRc.top) {
-        int l = visRc.left - winRc.left;
-        int t = visRc.top - winRc.top;
-        int r = winRc.right - visRc.right;
-        int b = winRc.bottom - visRc.bottom;
-        if (l >= 0 && l <= 32 && t >= 0 && t <= 32 && r >= 0 && r <= 32 && b >= 0 && b <= 32) {
-            padL = l; padT = t; padR = r; padB = b;
-            return;
-        }
-    }
-    int fx = 0, fy = 0;
-    GetWindowFramePadding(hwnd, fx, fy);
-    padL = fx;
-    padT = 0;
-    padR = fx;
-    padB = fy;
 }
 
 static void AdjustWorkRectForAutoHideTaskbar(const MONITORINFOEXW& full, RECT& work) {
@@ -1095,160 +1061,8 @@ static void ApplyDwmCleanEdges(HWND hwnd, bool borderlessSquare) {
     }
 }
 
-static void PostSnapPreviewRect(const RECT* prc) {
-    if (g_msgSnapPreview == 0) return;
-    if (!prc) {
-        if (!g_previewActive) return;
-        g_previewActive = false;
-        ZeroMemory(&g_lastPreviewRc, sizeof(g_lastPreviewRc));
-        HWND hHost = FindWindowW(L"SurroundSplitTrayWnd", NULL);
-        if (hHost) PostMessageW(hHost, g_msgSnapPreview, 0, 0);
-        return;
-    }
-    if (g_previewActive && EqualRect(&g_lastPreviewRc, prc)) return;
-    g_lastPreviewRc = *prc;
-    g_previewActive = true;
-    HWND hHost = FindWindowW(L"SurroundSplitTrayWnd", NULL);
-    if (hHost) {
-        WPARAM wp = (WPARAM)MAKELONG((short)prc->left, (short)prc->top);
-        LPARAM lp = (LPARAM)MAKELONG((short)(prc->right - prc->left), (short)(prc->bottom - prc->top));
-        PostMessageW(hHost, g_msgSnapPreview, wp, lp);
-    }
-}
-
 static bool IsNativelyArranged(HWND hwnd) {
     return (fnIsWindowArranged != NULL && hwnd != NULL && fnIsWindowArranged(hwnd) != FALSE);
-}
-
-static bool IsOsWindowArrangingEnabled() {
-    BOOL arranging = TRUE;
-    if (SystemParametersInfoW(0x0082 /* SPI_GETWINARRANGING */, 0, &arranging, 0)) {
-        return arranging != FALSE;
-    }
-    return true;
-}
-
-struct NativeSnapFlyoutCheckCtx {
-    RECT monRc;
-    bool found;
-};
-
-static BOOL CALLBACK CheckNativeSnapFlyoutEnumProc(HWND h, LPARAM lParam) {
-    if (!IsWindowVisible(h)) return TRUE;
-    wchar_t cls[64];
-    cls[0] = L'\0';
-    if (GetClassNameW(h, cls, 64) <= 0) return TRUE;
-    if (_wcsicmp(cls, L"XamlExplorerHostIslandWindow") != 0) return TRUE;
-
-    RECT rc;
-    if (!GetWindowRect(h, &rc)) return TRUE;
-    int w = rc.right - rc.left;
-    int hgt = rc.bottom - rc.top;
-    if (w < 100 || hgt < 32) return TRUE;
-
-    NativeSnapFlyoutCheckCtx* ctx = (NativeSnapFlyoutCheckCtx*)lParam;
-    RECT inter;
-    if (IntersectRect(&inter, &rc, &ctx->monRc)) {
-        // Top Snap Layouts Bar or Maximize-button Snap Layouts flyout sits in the upper band of the monitor
-        if (rc.top <= ctx->monRc.top + 380) {
-            ctx->found = true;
-            return FALSE;
-        }
-    }
-    return TRUE;
-}
-
-static bool IsNativeSnapFlyoutVisible(const MONITORINFOEXW& full) {
-    NativeSnapFlyoutCheckCtx ctx;
-    ctx.monRc = full.rcMonitor;
-    ctx.found = false;
-    EnumWindows(CheckNativeSnapFlyoutEnumProc, (LPARAM)&ctx);
-    return ctx.found;
-}
-
-static bool ComputeInnerBezelSnapZone(HWND hwnd, const MONITORINFOEXW& full, int cols, POINT pt, RECT& outZone, int& outCol, int& outSeamKey) {
-    outSeamKey = 0;
-    // Mode 0 (default) = 100% Native Windows 11 Snap Only. Only explicit Mode 2 enables inner-bezel pause snap.
-    if (g_cfg.seamDragSnap != 2 || !IsOsWindowArrangingEnabled()) return false;
-    if (GetPropW(hwnd, L"SSM_InNativeSnapEdge") != NULL) return false;
-    if (pt.x < full.rcMonitor.left || pt.x >= full.rcMonitor.right ||
-        pt.y < full.rcMonitor.top  || pt.y >= full.rcMonitor.bottom) {
-        return false;
-    }
-
-    UINT dpi = (fnGetDpiForWindow && hwnd) ? fnGetDpiForWindow(hwnd) : 96;
-    if (dpi < 96) dpi = 96;
-
-    // Never activate anywhere near outer edges or the top strip where Windows 11 native Snap / Top Snap Bar operates
-    const LONG kOuterGuardX  = MulDiv(64,  (int)dpi, 96);
-    const LONG kTopGuardY    = MulDiv(96,  (int)dpi, 96);
-    const LONG kSnapBarHalfW = MulDiv(420, (int)dpi, 96);
-    const LONG kSnapBarGuardY= MulDiv(260, (int)dpi, 96);
-
-    if (pt.x <= full.rcMonitor.left + kOuterGuardX || pt.x >= full.rcMonitor.right - kOuterGuardX) return false;
-    if (pt.y <= full.rcMonitor.top  + kTopGuardY) return false;
-
-    LONG surCenter = (full.rcMonitor.left + full.rcMonitor.right) / 2;
-    if (pt.y <= full.rcMonitor.top + kSnapBarGuardY && labs(pt.x - surCenter) <= kSnapBarHalfW) {
-        return false;
-    }
-
-    int col = XToColumn(pt.x, full, cols);
-    MONITORINFOEXW split;
-    SplitSurroundInfo(full, cols, col, split);
-    AdjustWorkRectForAutoHideTaskbar(full, split.rcWork);
-    outCol = col;
-
-    LONG workL = split.rcWork.left;
-    LONG workT = split.rcWork.top;
-    LONG workR = split.rcWork.right;
-    LONG workB = split.rcWork.bottom;
-    LONG workW = workR - workL;
-    LONG workH = workB - workT;
-    if (workW < 300 || workH < 200) return false;
-
-    const LONG kSeamPx     = MulDiv(10, (int)dpi, 96);
-    const LONG kCornerSpan = MulDiv(64, (int)dpi, 96);
-
-    bool isInnerLeftSeam  = (col > 0);
-    bool isInnerRightSeam = (col < cols - 1);
-
-    bool atInnerLeft  = isInnerLeftSeam  && (pt.x >= split.rcMonitor.left  && pt.x <= workL + kSeamPx);
-    bool atInnerRight = isInnerRightSeam && (pt.x <= split.rcMonitor.right && pt.x >= workR - kSeamPx);
-    if (!atInnerLeft && !atInnerRight) return false;
-
-    // Confirm Windows 11's native Top Snap Layouts Bar / Snap Flyout isn't open
-    if (IsNativeSnapFlyoutVisible(full)) return false;
-
-    LONG halfW = workW / 2;
-    LONG halfH = workH / 2;
-    bool inBottomCorner = (pt.y <= split.rcMonitor.bottom && pt.y >= workB - kCornerSpan);
-
-    if (atInnerLeft && inBottomCorner) {
-        RECT r = { workL, workT + halfH, workL + halfW, workB };
-        outZone = r;
-        outSeamKey = (col * 10) + 3;
-        return true;
-    }
-    if (atInnerRight && inBottomCorner) {
-        RECT r = { workL + halfW, workT + halfH, workR, workB };
-        outZone = r;
-        outSeamKey = (col * 10) + 4;
-        return true;
-    }
-    if (atInnerLeft) {
-        RECT r = { workL, workT, workL + halfW, workB };
-        outZone = r;
-        outSeamKey = (col * 10) + 1;
-        return true;
-    }
-    if (atInnerRight) {
-        RECT r = { workL + halfW, workT, workR, workB };
-        outZone = r;
-        outSeamKey = (col * 10) + 2;
-        return true;
-    }
-    return false;
 }
 
 static void MaybeRescueBezelSplitSpawn(HWND hwnd) {
@@ -1345,7 +1159,6 @@ static void UnregisterSubclassedHwnd(HWND hwnd) {
 
 static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR) {
     if (g_msgDetach != 0 && uMsg == g_msgDetach) {
-        PostSnapPreviewRect(NULL);
         ApplyDwmCleanEdges(hwnd, false);
         RemovePropW(hwnd, L"SSM_SpanMax");
         RemovePropW(hwnd, L"SSM_SpanFS");
@@ -1354,9 +1167,8 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         RemovePropW(hwnd, L"SSM_InSpanMMI");
         RemovePropW(hwnd, L"SSM_MoveTick");
         RemovePropW(hwnd, L"SSM_MoveCol");
-        RemovePropW(hwnd, L"SSM_InNativeSnapEdge");
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
-        RemovePropW(hwnd, L"SSM_Sub7");
+        RemovePropW(hwnd, L"SSM_Sub8");
         UnregisterSubclassedHwnd(hwnd);
         return 0;
     }
@@ -1369,16 +1181,11 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
     }
 
     if (uMsg == WM_NCDESTROY) {
-        PostSnapPreviewRect(NULL);
         LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
-        RemovePropW(hwnd, L"SSM_Sub7");
+        RemovePropW(hwnd, L"SSM_Sub8");
         UnregisterSubclassedHwnd(hwnd);
         return lr;
-    }
-
-    if ((uMsg == WM_CANCELMODE || uMsg == WM_CAPTURECHANGED) && g_previewActive) {
-        PostSnapPreviewRect(NULL);
     }
 
     if (uMsg == WM_SHOWWINDOW && wParam == TRUE && lParam == 0) {
@@ -1390,27 +1197,12 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
     }
 
     if (uMsg == WM_ENTERSIZEMOVE) {
-        RECT rc;
-        if (GetWindowRect(hwnd, &rc)) {
-            SetPropW(hwnd, L"SSM_MoveInitSz", (HANDLE)(ULONG_PTR)MAKELONG((short)(rc.right - rc.left), (short)(rc.bottom - rc.top)));
-        }
-        POINT ptInit;
-        if (GetCursorPos(&ptInit)) {
-            SetPropW(hwnd, L"SSM_MoveInitPt", (HANDLE)(ULONG_PTR)MAKELONG((short)ptInit.x, (short)ptInit.y));
-        }
-        g_seamHoverStartTick = 0;
-        g_seamHoverKey       = 0;
-        RemovePropW(hwnd, L"SSM_InNativeSnapEdge");
-        RemovePropW(hwnd, L"SSM_DragRestSz");
-        RemovePropW(hwnd, L"SSM_DragAnchor");
         RemovePropW(hwnd, L"SSM_WasMoved");
     } else if (uMsg == WM_MOVING) {
         SetPropW(hwnd, L"SSM_WasMoved", (HANDLE)1);
         POINT pt;
-        bool hasPt = (GetCursorPos(&pt) == TRUE);
-
         // Track live cursor physical column so native Windows 11 Top-Edge Drag-to-Maximize lands on the monitor under the cursor
-        if (hasPt && !g_shuttingDown && g_cfg.enabled && !g_userExcluded) {
+        if (!g_shuttingDown && g_cfg.enabled && !g_userExcluded && GetCursorPos(&pt)) {
             HMONITOR hMoveMon = Real_MonitorFromPoint ? Real_MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) : NULL;
             MONITORINFOEXW moveFull;
             ZeroMemory(&moveFull, sizeof(moveFull));
@@ -1422,164 +1214,13 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
                     SetPropW(hwnd, L"SSM_MoveCol",  (HANDLE)(ULONG_PTR)(curMoveCol + 1));
                     SetPropW(hwnd, L"SSM_MoveTick", (HANDLE)(ULONG_PTR)(GetTickCount() | 1));
                     SetPropW(hwnd, L"SSM_Col",      (HANDLE)(ULONG_PTR)(curMoveCol + 1));
-
-                    UINT dpi = (fnGetDpiForWindow && hwnd) ? fnGetDpiForWindow(hwnd) : 96;
-                    if (dpi < 96) dpi = 96;
-                    bool nearNativeEdge =
-                        (pt.y <= moveFull.rcMonitor.top    + MulDiv(48, (int)dpi, 96)) ||
-                        (pt.x <= moveFull.rcMonitor.left   + MulDiv(36, (int)dpi, 96)) ||
-                        (pt.x >= moveFull.rcMonitor.right  - MulDiv(36, (int)dpi, 96));
-                    if (nearNativeEdge) {
-                        SetPropW(hwnd, L"SSM_InNativeSnapEdge", (HANDLE)1);
-                    } else if (GetPropW(hwnd, L"SSM_InNativeSnapEdge") != NULL) {
-                        if (pt.y > moveFull.rcMonitor.top   + MulDiv(260, (int)dpi, 96) &&
-                            pt.x > moveFull.rcMonitor.left  + MulDiv(96,  (int)dpi, 96) &&
-                            pt.x < moveFull.rcMonitor.right - MulDiv(96,  (int)dpi, 96)) {
-                            RemovePropW(hwnd, L"SSM_InNativeSnapEdge");
-                        }
-                    }
                 }
             }
-        }
-
-        // Restore pre-snap floating size only for SurroundSplit-snapped windows (native Win11 handles IsWindowArranged windows itself)
-        if (hasPt && lParam != 0 && !g_shuttingDown && g_cfg.enabled && !g_userExcluded) {
-            RECT* pMoveRc = (RECT*)lParam;
-            ULONG_PTR dragRest = (ULONG_PTR)GetPropW(hwnd, L"SSM_DragRestSz");
-            if (dragRest != 0) {
-                ULONG_PTR anch = (ULONG_PTR)GetPropW(hwnd, L"SSM_DragAnchor");
-                int restW = (int)(short)LOWORD(dragRest);
-                int restH = (int)(short)HIWORD(dragRest);
-                int offX  = (int)(short)LOWORD(anch);
-                int offY  = (int)(short)HIWORD(anch);
-                pMoveRc->left   = pt.x - offX;
-                pMoveRc->top    = pt.y - offY;
-                pMoveRc->right  = pMoveRc->left + restW;
-                pMoveRc->bottom = pMoveRc->top  + restH;
-            } else if (GetPropW(hwnd, L"SSM_Snapped") != NULL) {
-                ULONG_PTR initPt = (ULONG_PTR)GetPropW(hwnd, L"SSM_MoveInitPt");
-                int initX = (int)(short)LOWORD(initPt);
-                int initY = (int)(short)HIWORD(initPt);
-                if (initPt == 0 || abs(pt.x - initX) > 6 || abs(pt.y - initY) > 6) {
-                    ULONG_PTR preSz = (ULONG_PTR)GetPropW(hwnd, L"SSM_PreSnapSz");
-                    RemovePropW(hwnd, L"SSM_Snapped");
-                    ApplyDwmCleanEdges(hwnd, false);
-                    if (preSz != 0) {
-                        int restW = (int)(short)LOWORD(preSz);
-                        int restH = (int)(short)HIWORD(preSz);
-                        int curW  = pMoveRc->right - pMoveRc->left;
-                        int curH  = pMoveRc->bottom - pMoveRc->top;
-                        if (restW >= 220 && restH >= 140 && curW > 0 && (abs(restW - curW) > 12 || abs(restH - curH) > 12)) {
-                            double ratioX = (double)(pt.x - pMoveRc->left) / (double)curW;
-                            if (ratioX < 0.12) ratioX = 0.12;
-                            if (ratioX > 0.88) ratioX = 0.88;
-                            int offX = (int)(restW * ratioX);
-                            int offY = pt.y - pMoveRc->top;
-                            if (offY < 6)  offY = 14;
-                            if (offY > 44) offY = 20;
-                            SetPropW(hwnd, L"SSM_DragRestSz", (HANDLE)(ULONG_PTR)MAKELONG((short)restW, (short)restH));
-                            SetPropW(hwnd, L"SSM_DragAnchor", (HANDLE)(ULONG_PTR)MAKELONG((short)offX, (short)offY));
-                            SetPropW(hwnd, L"SSM_MoveInitSz", (HANDLE)preSz);
-                            pMoveRc->left   = pt.x - offX;
-                            pMoveRc->top    = pt.y - offY;
-                            pMoveRc->right  = pMoveRc->left + restW;
-                            pMoveRc->bottom = pMoveRc->top  + restH;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (!g_shuttingDown && g_cfg.enabled && !g_userExcluded && (g_cfg.seamDragSnap == 2) &&
-            !IsSpanModifierPressed() && (GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME)) {
-            HMONITOR hMon = Real_MonitorFromWindow ? Real_MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
-            MONITORINFOEXW full;
-            ZeroMemory(&full, sizeof(full));
-            full.cbSize = sizeof(full);
-            if (hMon && Real_GetMonitorInfoW && Real_GetMonitorInfoW(hMon, &full) && hasPt) {
-                int cols = GetSurroundColumns(full);
-                RECT zone;
-                int col = 0;
-                int seamKey = 0;
-                if (cols > 1 && ComputeInnerBezelSnapZone(hwnd, full, cols, pt, zone, col, seamKey)) {
-                    DWORD nowTick = GetTickCount() | 1;
-                    if (g_seamHoverKey != seamKey || g_seamHoverStartTick == 0) {
-                        g_seamHoverKey       = seamKey;
-                        g_seamHoverStartTick = nowTick;
-                    }
-                    // Host delays visual reveal by 150ms (TIMER_PREVIEW_DWELL) so stationary holds open at 150ms while fast crossings never flash
-                    PostSnapPreviewRect(&zone);
-                } else {
-                    g_seamHoverStartTick = 0;
-                    g_seamHoverKey       = 0;
-                    PostSnapPreviewRect(NULL);
-                }
-            }
-        } else {
-            g_seamHoverStartTick = 0;
-            g_seamHoverKey       = 0;
-            if (g_previewActive) PostSnapPreviewRect(NULL);
         }
     } else if (uMsg == WM_EXITSIZEMOVE) {
         bool wasMoved = (GetPropW(hwnd, L"SSM_WasMoved") != NULL);
-        DWORD dwellStart = g_seamHoverStartTick;
-        int   dwellKey   = g_seamHoverKey;
-        g_seamHoverStartTick = 0;
-        g_seamHoverKey       = 0;
         RemovePropW(hwnd, L"SSM_WasMoved");
-        RemovePropW(hwnd, L"SSM_DragRestSz");
-        RemovePropW(hwnd, L"SSM_DragAnchor");
-        RemovePropW(hwnd, L"SSM_MoveInitPt");
-
         LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
-        bool inNativeEdge = (GetPropW(hwnd, L"SSM_InNativeSnapEdge") != NULL);
-        RemovePropW(hwnd, L"SSM_InNativeSnapEdge");
-
-        // Never override if Windows 11 natively snapped (IsWindowArranged) or maximized (WS_MAXIMIZE) the window
-        if (wasMoved && !inNativeEdge && !g_shuttingDown && g_cfg.enabled && !g_userExcluded &&
-            (g_cfg.seamDragSnap == 2) && dwellStart != 0 && ((GetTickCount() | 1) - dwellStart) >= 150 &&
-            !IsSpanModifierPressed() && (GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME) &&
-            !(GetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZE) && !IsNativelyArranged(hwnd)) {
-            HMONITOR hMon = Real_MonitorFromWindow ? Real_MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
-            MONITORINFOEXW full;
-            ZeroMemory(&full, sizeof(full));
-            full.cbSize = sizeof(full);
-            POINT pt;
-            if (hMon && Real_GetMonitorInfoW && Real_GetMonitorInfoW(hMon, &full) && GetCursorPos(&pt)) {
-                int cols = GetSurroundColumns(full);
-                RECT zone;
-                int snapCol = 0;
-                int seamKey = 0;
-                if (cols > 1 && ComputeInnerBezelSnapZone(hwnd, full, cols, pt, zone, snapCol, seamKey) && seamKey == dwellKey) {
-                    SetPropW(hwnd, L"SSM_Col", (HANDLE)(ULONG_PTR)(snapCol + 1));
-                    if (!GetPropW(hwnd, L"SSM_Snapped")) {
-                        HANDLE initSz = GetPropW(hwnd, L"SSM_MoveInitSz");
-                        if (initSz) SetPropW(hwnd, L"SSM_PreSnapSz", initSz);
-                    }
-                    SetPropW(hwnd, L"SSM_Snapped", (HANDLE)1);
-                    ApplyDwmCleanEdges(hwnd, true);
-                    int padL = 0, padT = 0, padR = 0, padB = 0;
-                    GetExtendedFrameMargins(hwnd, padL, padT, padR, padB);
-                    int outX = zone.left - padL;
-                    int outY = zone.top  - padT;
-                    int outW = (zone.right - zone.left) + padL + padR;
-                    int outH = (zone.bottom - zone.top) + padT + padB;
-
-                    g_previewActive = false;
-                    ZeroMemory(&g_lastPreviewRc, sizeof(g_lastPreviewRc));
-                    HWND hHost = FindWindowW(L"SurroundSplitTrayWnd", NULL);
-                    if (hHost && g_msgSnapCommit != 0 &&
-                        PostMessageW(hHost, g_msgSnapCommit, (WPARAM)MAKELONG((short)outX, (short)outY), (LPARAM)MAKELONG((short)outW, (short)outH))) {
-                        // Host performs 167ms Win11 cubic-bezier(0,0,0,1) glide and dismisses Acrylic preview
-                    } else {
-                        PostSnapPreviewRect(NULL);
-                        SetWindowPos(hwnd, NULL, outX, outY, outW, outH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-                    }
-                    return lr;
-                }
-            }
-        }
-        PostSnapPreviewRect(NULL);
         if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZE)) {
             RemovePropW(hwnd, L"SSM_SpanMax");
             RemovePropW(hwnd, L"SSM_SpanMaxTick");
@@ -1890,7 +1531,7 @@ static void RefreshMaximizedBounds(HWND hwnd) {
 
 static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
     if (g_shuttingDown || !fnSetWindowSubclass || !hwnd) return;
-    if (GetPropW(hwnd, L"SSM_Sub7")) {
+    if (GetPropW(hwnd, L"SSM_Sub8")) {
         if (refreshNow) RefreshMaximizedBounds(hwnd);
         return;
     }
@@ -1898,7 +1539,7 @@ static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
     if (GetWindowThreadProcessId(hwnd, NULL) != GetCurrentThreadId()) return;
 
     if (fnSetWindowSubclass(hwnd, SubclassProc, kSubclassId, 0)) {
-        SetPropW(hwnd, L"SSM_Sub7", (HANDLE)1);
+        SetPropW(hwnd, L"SSM_Sub8", (HANDLE)1);
         if (IsWindowVisible(hwnd)) {
             SetPropW(hwnd, L"SSM_InitPos", (HANDLE)1);
         }
@@ -1922,9 +1563,8 @@ static void DetachCurrentThreadSubclasses() {
             RemovePropW(h, L"SSM_InSpanMMI");
             RemovePropW(h, L"SSM_MoveTick");
             RemovePropW(h, L"SSM_MoveCol");
-            RemovePropW(h, L"SSM_InNativeSnapEdge");
             fnRemoveWindowSubclass(h, SubclassProc, kSubclassId);
-            RemovePropW(h, L"SSM_Sub7");
+            RemovePropW(h, L"SSM_Sub8");
             g_subHwnds[i] = NULL;
         }
     }
@@ -1938,7 +1578,6 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK CallWndProcHook(int nCode, WPA
 
         if (g_msgDetach != 0 && cwp->message == g_msgDetach) {
             InterlockedExchange(&g_shuttingDown, 1);
-            PostSnapPreviewRect(NULL);
             DetachCurrentThreadSubclasses();
             UnpatchAllModules();
             return CallNextHookEx(NULL, nCode, wParam, lParam);
