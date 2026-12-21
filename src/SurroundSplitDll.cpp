@@ -42,7 +42,7 @@ static const HMONITOR HMON_VIRTUAL_FULL = (HMONITOR)(ULONG_PTR)0x7FFE5350;
 static const HMONITOR HMON_VIRTUAL_COL1 = (HMONITOR)(ULONG_PTR)0x7FFE5353;
 static const HMONITOR HMON_VIRTUAL_COL2 = (HMONITOR)(ULONG_PTR)0x7FFE5354;
 static const HMONITOR HMON_VIRTUAL_COL3 = (HMONITOR)(ULONG_PTR)0x7FFE5355;
-static const UINT_PTR kSubclassId       = 0x53534D23;
+static const UINT_PTR kSubclassId       = 0x53534D24;
 static const COLORREF kPinnedBorderRgb  = RGB(0, 188, 242);
 
 static LONG MinL(LONG a, LONG b) { return (a < b) ? a : b; }
@@ -118,6 +118,7 @@ static UINT             g_msgAttach        = 0;
 static UINT             g_msgDetach        = 0;
 static UINT             g_msgReload        = 0;
 static UINT             g_msgSnapPreview   = 0;
+static UINT             g_msgSnapCommit    = 0;
 static RECT             g_lastPreviewRc    = { 0, 0, 0, 0 };
 static bool             g_previewActive    = false;
 
@@ -810,6 +811,7 @@ static BOOL CALLBACK InitProcessOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
     g_msgDetach      = RegisterWindowMessageW(L"SurroundSplit_DetachMsg");
     g_msgReload      = RegisterWindowMessageW(L"SurroundSplit_ReloadMsg");
     g_msgSnapPreview = RegisterWindowMessageW(L"SurroundSplit_SnapPreviewMsg");
+    g_msgSnapCommit  = RegisterWindowMessageW(L"SurroundSplit_SnapCommitMsg");
 
     HMODULE hUser32   = GetModuleHandleW(L"user32.dll");
     HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
@@ -1114,11 +1116,13 @@ static bool ComputeDragSnapZone(HWND hwnd, const MONITORINFOEXW& full, int cols,
     LONG workH = workB - workT;
     if (workW < 300 || workH < 200) return false;
 
+    UINT dpi = (fnGetDpiForWindow && hwnd) ? fnGetDpiForWindow(hwnd) : 96;
+    if (dpi < 96) dpi = 96;
     LONG halfW = workW / 2;
     LONG halfH = workH / 2;
-    const LONG kEdgePx     = 14;
-    const LONG kTopPx      = 10;
-    const LONG kCornerSpan = 38;
+    const LONG kEdgePx     = MulDiv(15, (int)dpi, 96);
+    const LONG kTopPx      = MulDiv(9,  (int)dpi, 96);
+    const LONG kCornerSpan = MulDiv(48, (int)dpi, 96);
 
     bool atLeft   = (pt.x >= split.rcMonitor.left && pt.x <= workL + kEdgePx);
     bool atRight  = (pt.x <= split.rcMonitor.right && pt.x >= workR - kEdgePx);
@@ -1271,7 +1275,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         RemovePropW(hwnd, L"SSM_SpanMaxTick");
         RemovePropW(hwnd, L"SSM_InSpanMMI");
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
-        RemovePropW(hwnd, L"SSM_Sub4");
+        RemovePropW(hwnd, L"SSM_Sub5");
         UnregisterSubclassedHwnd(hwnd);
         return 0;
     }
@@ -1287,7 +1291,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         PostSnapPreviewRect(NULL);
         LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
-        RemovePropW(hwnd, L"SSM_Sub4");
+        RemovePropW(hwnd, L"SSM_Sub5");
         UnregisterSubclassedHwnd(hwnd);
         return lr;
     }
@@ -1309,17 +1313,73 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         if (GetWindowRect(hwnd, &rc)) {
             SetPropW(hwnd, L"SSM_MoveInitSz", (HANDLE)(ULONG_PTR)MAKELONG((short)(rc.right - rc.left), (short)(rc.bottom - rc.top)));
         }
+        POINT ptInit;
+        if (GetCursorPos(&ptInit)) {
+            SetPropW(hwnd, L"SSM_MoveInitPt", (HANDLE)(ULONG_PTR)MAKELONG((short)ptInit.x, (short)ptInit.y));
+        }
+        RemovePropW(hwnd, L"SSM_DragRestSz");
+        RemovePropW(hwnd, L"SSM_DragAnchor");
         RemovePropW(hwnd, L"SSM_WasMoved");
     } else if (uMsg == WM_MOVING) {
         SetPropW(hwnd, L"SSM_WasMoved", (HANDLE)1);
+        POINT pt;
+        bool hasPt = (GetCursorPos(&pt) == TRUE);
+
+        // Windows 11 native pull-away un-snap: restore pre-snap floating size anchored proportionally under cursor
+        if (hasPt && lParam != 0 && !g_shuttingDown && g_cfg.enabled && !g_userExcluded) {
+            RECT* pMoveRc = (RECT*)lParam;
+            ULONG_PTR dragRest = (ULONG_PTR)GetPropW(hwnd, L"SSM_DragRestSz");
+            if (dragRest != 0) {
+                ULONG_PTR anch = (ULONG_PTR)GetPropW(hwnd, L"SSM_DragAnchor");
+                int restW = (int)(short)LOWORD(dragRest);
+                int restH = (int)(short)HIWORD(dragRest);
+                int offX  = (int)(short)LOWORD(anch);
+                int offY  = (int)(short)HIWORD(anch);
+                pMoveRc->left   = pt.x - offX;
+                pMoveRc->top    = pt.y - offY;
+                pMoveRc->right  = pMoveRc->left + restW;
+                pMoveRc->bottom = pMoveRc->top  + restH;
+            } else if (GetPropW(hwnd, L"SSM_Snapped") != NULL) {
+                ULONG_PTR initPt = (ULONG_PTR)GetPropW(hwnd, L"SSM_MoveInitPt");
+                int initX = (int)(short)LOWORD(initPt);
+                int initY = (int)(short)HIWORD(initPt);
+                if (initPt == 0 || abs(pt.x - initX) > 6 || abs(pt.y - initY) > 6) {
+                    ULONG_PTR preSz = (ULONG_PTR)GetPropW(hwnd, L"SSM_PreSnapSz");
+                    RemovePropW(hwnd, L"SSM_Snapped");
+                    ApplyDwmCleanEdges(hwnd, false);
+                    if (preSz != 0) {
+                        int restW = (int)(short)LOWORD(preSz);
+                        int restH = (int)(short)HIWORD(preSz);
+                        int curW  = pMoveRc->right - pMoveRc->left;
+                        int curH  = pMoveRc->bottom - pMoveRc->top;
+                        if (restW >= 220 && restH >= 140 && curW > 0 && (abs(restW - curW) > 12 || abs(restH - curH) > 12)) {
+                            double ratioX = (double)(pt.x - pMoveRc->left) / (double)curW;
+                            if (ratioX < 0.12) ratioX = 0.12;
+                            if (ratioX > 0.88) ratioX = 0.88;
+                            int offX = (int)(restW * ratioX);
+                            int offY = pt.y - pMoveRc->top;
+                            if (offY < 6)  offY = 14;
+                            if (offY > 44) offY = 20;
+                            SetPropW(hwnd, L"SSM_DragRestSz", (HANDLE)(ULONG_PTR)MAKELONG((short)restW, (short)restH));
+                            SetPropW(hwnd, L"SSM_DragAnchor", (HANDLE)(ULONG_PTR)MAKELONG((short)offX, (short)offY));
+                            SetPropW(hwnd, L"SSM_MoveInitSz", (HANDLE)preSz);
+                            pMoveRc->left   = pt.x - offX;
+                            pMoveRc->top    = pt.y - offY;
+                            pMoveRc->right  = pMoveRc->left + restW;
+                            pMoveRc->bottom = pMoveRc->top  + restH;
+                        }
+                    }
+                }
+            }
+        }
+
         if (!g_shuttingDown && g_cfg.enabled && !g_userExcluded && g_cfg.seamDragSnap &&
             !IsSpanModifierPressed() && (GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME)) {
             HMONITOR hMon = Real_MonitorFromWindow ? Real_MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
             MONITORINFOEXW full;
             ZeroMemory(&full, sizeof(full));
             full.cbSize = sizeof(full);
-            POINT pt;
-            if (hMon && Real_GetMonitorInfoW && Real_GetMonitorInfoW(hMon, &full) && GetCursorPos(&pt)) {
+            if (hMon && Real_GetMonitorInfoW && Real_GetMonitorInfoW(hMon, &full) && hasPt) {
                 int cols = GetSurroundColumns(full);
                 RECT zone;
                 bool doMax = false;
@@ -1334,9 +1394,11 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             PostSnapPreviewRect(NULL);
         }
     } else if (uMsg == WM_EXITSIZEMOVE) {
-        PostSnapPreviewRect(NULL);
         bool wasMoved = (GetPropW(hwnd, L"SSM_WasMoved") != NULL);
         RemovePropW(hwnd, L"SSM_WasMoved");
+        RemovePropW(hwnd, L"SSM_DragRestSz");
+        RemovePropW(hwnd, L"SSM_DragAnchor");
+        RemovePropW(hwnd, L"SSM_MoveInitPt");
 
         LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
         if (wasMoved && !g_shuttingDown && g_cfg.enabled && !g_userExcluded && g_cfg.seamDragSnap &&
@@ -1355,6 +1417,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
                 if (cols > 1 && ComputeDragSnapZone(hwnd, full, cols, pt, zone, doMax, snapCol)) {
                     SetPropW(hwnd, L"SSM_Col", (HANDLE)(ULONG_PTR)(snapCol + 1));
                     if (doMax) {
+                        PostSnapPreviewRect(NULL);
                         RemovePropW(hwnd, L"SSM_SpanMax");
                         ShowWindow(hwnd, SW_MAXIMIZE);
                     } else {
@@ -1366,18 +1429,27 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
                         ApplyDwmCleanEdges(hwnd, true);
                         int padL = 0, padT = 0, padR = 0, padB = 0;
                         GetExtendedFrameMargins(hwnd, padL, padT, padR, padB);
-                        SetWindowPos(
-                            hwnd, NULL,
-                            zone.left - padL,
-                            zone.top - padT,
-                            (zone.right - zone.left) + padL + padR,
-                            (zone.bottom - zone.top) + padT + padB,
-                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                        int outX = zone.left - padL;
+                        int outY = zone.top  - padT;
+                        int outW = (zone.right - zone.left) + padL + padR;
+                        int outH = (zone.bottom - zone.top) + padT + padB;
+
+                        g_previewActive = false;
+                        ZeroMemory(&g_lastPreviewRc, sizeof(g_lastPreviewRc));
+                        HWND hHost = FindWindowW(L"SurroundSplitTrayWnd", NULL);
+                        if (hHost && g_msgSnapCommit != 0 &&
+                            PostMessageW(hHost, g_msgSnapCommit, (WPARAM)MAKELONG((short)outX, (short)outY), (LPARAM)MAKELONG((short)outW, (short)outH))) {
+                            // Host performs 120Hz Fluent cubic-out glide into snapped slot and dismisses Acrylic preview
+                        } else {
+                            PostSnapPreviewRect(NULL);
+                            SetWindowPos(hwnd, NULL, outX, outY, outW, outH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                        }
                     }
                     return lr;
                 }
             }
         }
+        PostSnapPreviewRect(NULL);
         if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZE)) {
             RemovePropW(hwnd, L"SSM_SpanMax");
             RemovePropW(hwnd, L"SSM_SpanMaxTick");
@@ -1686,7 +1758,7 @@ static void RefreshMaximizedBounds(HWND hwnd) {
 
 static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
     if (g_shuttingDown || !fnSetWindowSubclass || !hwnd) return;
-    if (GetPropW(hwnd, L"SSM_Sub4")) {
+    if (GetPropW(hwnd, L"SSM_Sub5")) {
         if (refreshNow) RefreshMaximizedBounds(hwnd);
         return;
     }
@@ -1694,7 +1766,7 @@ static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
     if (GetWindowThreadProcessId(hwnd, NULL) != GetCurrentThreadId()) return;
 
     if (fnSetWindowSubclass(hwnd, SubclassProc, kSubclassId, 0)) {
-        SetPropW(hwnd, L"SSM_Sub4", (HANDLE)1);
+        SetPropW(hwnd, L"SSM_Sub5", (HANDLE)1);
         if (IsWindowVisible(hwnd)) {
             SetPropW(hwnd, L"SSM_InitPos", (HANDLE)1);
         }
@@ -1717,7 +1789,7 @@ static void DetachCurrentThreadSubclasses() {
             RemovePropW(h, L"SSM_SpanMaxTick");
             RemovePropW(h, L"SSM_InSpanMMI");
             fnRemoveWindowSubclass(h, SubclassProc, kSubclassId);
-            RemovePropW(h, L"SSM_Sub4");
+            RemovePropW(h, L"SSM_Sub5");
             g_subHwnds[i] = NULL;
         }
     }
