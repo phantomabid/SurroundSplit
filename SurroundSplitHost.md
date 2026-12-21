@@ -158,6 +158,30 @@ static UINT             g_msgTaskbarCreated = 0;
 static UINT             g_msgReload         = 0;
 static UINT             g_msgSnapPreview    = 0;
 static UINT             g_msgOpenGui        = 0;
+static bool             g_nvBugActive       = false;
+
+#ifndef MSGFLT_ADD
+#define MSGFLT_ADD 1
+#endif
+#ifndef MSGFLT_ALLOW
+#define MSGFLT_ALLOW 1
+#endif
+
+static void AllowUipiMessage(HWND hwnd, UINT msg) {
+    if (msg == 0) return;
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    if (!hUser) return;
+    typedef BOOL (WINAPI *PFN_ChangeWindowMessageFilterEx)(HWND, UINT, DWORD, PVOID);
+    typedef BOOL (WINAPI *PFN_ChangeWindowMessageFilter)(UINT, DWORD);
+    PFN_ChangeWindowMessageFilterEx fnEx = (PFN_ChangeWindowMessageFilterEx)GetProcAddress(hUser, "ChangeWindowMessageFilterEx");
+    if (fnEx && hwnd) {
+        fnEx(hwnd, msg, MSGFLT_ALLOW, NULL);
+    }
+    PFN_ChangeWindowMessageFilter fn = (PFN_ChangeWindowMessageFilter)GetProcAddress(hUser, "ChangeWindowMessageFilter");
+    if (fn) {
+        fn(msg, MSGFLT_ADD);
+    }
+}
 
 static LONG MaxL(LONG a, LONG b) { return (a > b) ? a : b; }
 static LONG MinL(LONG a, LONG b) { return (a < b) ? a : b; }
@@ -222,8 +246,8 @@ static void UpdateTrayIcon() {
     if (!g_hTrayWnd) return;
     if (g_hcfg.trayIcon) {
         wcscpy_s(g_nid.szTip, g_hcfg.enabled
-            ? L"SurroundSplit v2.0.1 (Active - Double-click for Settings)"
-            : L"SurroundSplit v2.0.1 (Paused - Double-click for Settings)");
+            ? L"SurroundSplit v2.0.3 (Active - Double-click for Settings)"
+            : L"SurroundSplit v2.0.3 (Paused - Double-click for Settings)");
         if (!g_trayAdded) {
             g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &g_nid) == TRUE);
         } else {
@@ -242,6 +266,7 @@ static void ReloadAndBroadcast() {
     ApplyHotkeys();
     UpdateTrayIcon();
     if (g_hSettingsWnd && IsWindow(g_hSettingsWnd)) {
+        g_nvBugActive = IsNvSmartMaxDllPresent();
         PopulateSettingsControls();
         InvalidateRect(g_hSettingsWnd, NULL, TRUE);
     }
@@ -277,10 +302,36 @@ static void GetHostColBounds(const MONITORINFOEXW& full, int cols, int col, LONG
     outR = (col == cols - 1) ? full.rcMonitor.right : (outL + colW);
 }
 
+static void AdjustHostWorkRectForAutoHideTaskbar(const MONITORINFOEXW& full, RECT& work) {
+    if (EqualRect(&full.rcWork, &full.rcMonitor)) {
+        HWND hTray = FindWindowW(L"Shell_TrayWnd", NULL);
+        HMONITOR hTrayMon = hTray ? MonitorFromWindow(hTray, MONITOR_DEFAULTTONULL) : NULL;
+        if (hTrayMon != NULL) {
+            MONITORINFOEXW tmi;
+            ZeroMemory(&tmi, sizeof(tmi));
+            tmi.cbSize = sizeof(tmi);
+            if (GetMonitorInfoW(hTrayMon, &tmi) && EqualRect(&tmi.rcMonitor, &full.rcMonitor)) {
+                RECT tr;
+                if (GetWindowRect(hTray, &tr)) {
+                    if (tr.top >= full.rcMonitor.bottom - 64) work.bottom -= 1;
+                    else if (tr.bottom <= full.rcMonitor.top + 64) work.top += 1;
+                    else if (tr.right <= full.rcMonitor.left + 64 && work.left == full.rcMonitor.left) work.left += 1;
+                    else if (tr.left >= full.rcMonitor.right - 64 && work.right == full.rcMonitor.right) work.right -= 1;
+                }
+            }
+        }
+    }
+}
+
+static void GetHostFullWorkRect(const MONITORINFOEXW& full, RECT& outWork) {
+    outWork = full.rcWork;
+    AdjustHostWorkRectForAutoHideTaskbar(full, outWork);
+}
+
 static void GetHostColWorkRect(const MONITORINFOEXW& full, int cols, int col, RECT& outWork) {
     LONG colL = 0, colR = 0;
     GetHostColBounds(full, cols, col, colL, colR);
-    outWork = full.rcWork;
+    GetHostFullWorkRect(full, outWork);
     if (outWork.left < colL)  outWork.left  = colL;
     if (outWork.right > colR) outWork.right = colR;
 }
@@ -310,8 +361,63 @@ static void GetHostExtendedMargins(HWND hwnd, int& padL, int& padT, int& padR, i
             return;
         }
     }
-    padL = padR = padB = 7;
+    int fx = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(92);
+    int fy = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(92);
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    if (hUser && hwnd) {
+        typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+        typedef int  (WINAPI *PFN_GetSystemMetricsForDpi)(int, UINT);
+        PFN_GetDpiForWindow fnDpi = (PFN_GetDpiForWindow)GetProcAddress(hUser, "GetDpiForWindow");
+        PFN_GetSystemMetricsForDpi fnSm = (PFN_GetSystemMetricsForDpi)GetProcAddress(hUser, "GetSystemMetricsForDpi");
+        if (fnDpi && fnSm) {
+            UINT dpi = fnDpi(hwnd);
+            if (dpi >= 96) {
+                fx = fnSm(SM_CXSIZEFRAME, dpi) + fnSm(92, dpi);
+                fy = fnSm(SM_CYSIZEFRAME, dpi) + fnSm(92, dpi);
+            }
+        }
+    }
+    if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME)) { fx = 0; fy = 0; }
+    padL = padR = fx;
+    padB = fy;
     padT = 0;
+}
+
+static void GetHostFramePadding(HWND hwnd, int& fx, int& fy) {
+    if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME)) { fx = 0; fy = 0; return; }
+    fx = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(92);
+    fy = GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(92);
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    if (hUser && hwnd) {
+        typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+        typedef int  (WINAPI *PFN_GetSystemMetricsForDpi)(int, UINT);
+        PFN_GetDpiForWindow fnDpi = (PFN_GetDpiForWindow)GetProcAddress(hUser, "GetDpiForWindow");
+        PFN_GetSystemMetricsForDpi fnSm = (PFN_GetSystemMetricsForDpi)GetProcAddress(hUser, "GetSystemMetricsForDpi");
+        if (fnDpi && fnSm) {
+            UINT dpi = fnDpi(hwnd);
+            if (dpi >= 96) {
+                fx = fnSm(SM_CXSIZEFRAME, dpi) + fnSm(92, dpi);
+                fy = fnSm(SM_CYSIZEFRAME, dpi) + fnSm(92, dpi);
+            }
+        }
+    }
+}
+
+static bool IsHostBorderlessFullscreen(HWND hwnd, const RECT& rc, const MONITORINFOEXW& full, int cols) {
+    LONG style = GetWindowLongW(hwnd, GWL_STYLE);
+    if (style & WS_MAXIMIZE) return false;
+    if (GetPropW(hwnd, L"SSM_Snapped") != NULL) return false;
+    int monW = full.rcMonitor.right - full.rcMonitor.left;
+    int monH = full.rcMonitor.bottom - full.rcMonitor.top;
+    int colW = monW / cols;
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (h < (monH - 4) || h > (monH + 4)) return false;
+    bool widthMatches = (w >= (monW - 8) && w <= (monW + 8)) || (w >= (colW - 64) && w <= (colW + 8));
+    if (!widthMatches) return false;
+    bool hasThickCaption = ((style & (WS_CAPTION | WS_THICKFRAME)) == (WS_CAPTION | WS_THICKFRAME));
+    bool exactTopBottom  = (rc.top == full.rcMonitor.top && rc.bottom == full.rcMonitor.bottom);
+    return (!hasThickCaption) || exactTopBottom;
 }
 
 static void ApplyHostCleanSnapStyle(HWND hwnd, bool clean) {
@@ -447,34 +553,38 @@ static void HandleUniversalSpanToggle() {
     LONG style = GetWindowLongW(fg, GWL_STYLE);
     RECT rc;
     if (!GetWindowRect(fg, &rc)) return;
-    int monH = full.rcMonitor.bottom - full.rcMonitor.top;
-    int h = rc.bottom - rc.top;
 
-    if (!(style & WS_MAXIMIZE) && h >= (monH - 8)) {
+    if (IsHostBorderlessFullscreen(fg, rc, full, cols)) {
         HandleSpanFullscreenHotkey();
         return;
     }
 
     if (style & WS_MAXIMIZE) {
+        int fx = 0, fy = 0;
+        GetHostFramePadding(fg, fx, fy);
         if (GetPropW(fg, L"SSM_SpanMax")) {
             RemovePropW(fg, L"SSM_SpanMax");
             ULONG_PTR saved = (ULONG_PTR)GetPropW(fg, L"SSM_Col");
             int col = (saved >= 1 && (int)saved <= cols) ? (int)(saved - 1) : 0;
             RECT cw;
             GetHostColWorkRect(full, cols, col, cw);
-            SetWindowPos(fg, NULL, cw.left, rc.top, cw.right - cw.left, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            int colX = g_hcfg.zeroSpillBorders ? cw.left : (cw.left - fx);
+            int colW = g_hcfg.zeroSpillBorders ? (cw.right - cw.left) : ((cw.right - cw.left) + fx * 2);
+            SetWindowPos(fg, NULL, colX, cw.top - fy, colW, (cw.bottom - cw.top) + fy * 2, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         } else {
             int col = HostXToCol(rc.left + (rc.right - rc.left) / 2, full, cols);
             SetPropW(fg, L"SSM_Col", (HANDLE)(ULONG_PTR)(col + 1));
             SetPropW(fg, L"SSM_SpanMax", (HANDLE)1);
-            int padL = 0, padT = 0, padR = 0, padB = 0;
-            GetHostExtendedMargins(fg, padL, padT, padR, padB);
+            RECT fw;
+            GetHostFullWorkRect(full, fw);
+            int spanX = g_hcfg.zeroSpillBorders ? fw.left : (fw.left - fx);
+            int spanW = g_hcfg.zeroSpillBorders ? (fw.right - fw.left) : ((fw.right - fw.left) + fx * 2);
             SetWindowPos(
                 fg, NULL,
-                full.rcWork.left - padL,
-                full.rcWork.top - padB,
-                (full.rcWork.right - full.rcWork.left) + padL + padR,
-                (full.rcWork.bottom - full.rcWork.top) + padB * 2,
+                spanX,
+                fw.top - fy,
+                spanW,
+                (fw.bottom - fw.top) + fy * 2,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
         return;
@@ -540,7 +650,6 @@ static void HandleMoveColumnHotkey(int delta) {
     int monH = full.rcMonitor.bottom - full.rcMonitor.top;
     int colW = monW / cols;
     int w = rc.right - rc.left;
-    int h = rc.bottom - rc.top;
 
     int curCol = HostXToCol(rc.left + w / 2, full, cols);
     int nextCol = (curCol + delta + cols) % cols;
@@ -552,8 +661,14 @@ static void HandleMoveColumnHotkey(int delta) {
 
     if (style & WS_MAXIMIZE) {
         RemovePropW(fg, L"SSM_SpanMax");
-        SetWindowPos(fg, NULL, nextL, rc.top, nextR - nextL, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    } else if (h >= (monH - 8) && w >= (colW - 64) && w <= (colW + 16)) {
+        int fx = 0, fy = 0;
+        GetHostFramePadding(fg, fx, fy);
+        RECT nw;
+        GetHostColWorkRect(full, cols, nextCol, nw);
+        int maxX = g_hcfg.zeroSpillBorders ? nw.left : (nw.left - fx);
+        int maxW = g_hcfg.zeroSpillBorders ? (nw.right - nw.left) : ((nw.right - nw.left) + fx * 2);
+        SetWindowPos(fg, NULL, maxX, nw.top - fy, maxW, (nw.bottom - nw.top) + fy * 2, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    } else if (IsHostBorderlessFullscreen(fg, rc, full, cols) && w <= (colW + 16)) {
         RemovePropW(fg, L"SSM_SpanFS");
         SetWindowPos(fg, NULL, nextL, full.rcMonitor.top, nextR - nextL, monH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     } else {
@@ -591,9 +706,13 @@ static void HandleMaximizeOrRestoreCol(bool maximize) {
         RemovePropW(fg, L"SSM_SpanMax");
         RemovePropW(fg, L"SSM_Snapped");
         if (style & WS_MAXIMIZE) {
+            int fx = 0, fy = 0;
+            GetHostFramePadding(fg, fx, fy);
             RECT cw;
             GetHostColWorkRect(full, cols, col, cw);
-            SetWindowPos(fg, NULL, cw.left, rc.top, cw.right - cw.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            int maxX = g_hcfg.zeroSpillBorders ? cw.left : (cw.left - fx);
+            int maxW = g_hcfg.zeroSpillBorders ? (cw.right - cw.left) : ((cw.right - cw.left) + fx * 2);
+            SetWindowPos(fg, NULL, maxX, cw.top - fy, maxW, (cw.bottom - cw.top) + fy * 2, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         } else {
             ShowWindow(fg, SW_MAXIMIZE);
         }
@@ -829,6 +948,13 @@ static LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
         DeleteObject(br);
         return 1;
     }
+    if (uMsg == WM_TIMER && wParam == 1) {
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+            KillTimer(hwnd, 1);
+            ShowWindow(hwnd, SW_HIDE);
+        }
+        return 0;
+    }
     return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 }
 
@@ -861,6 +987,7 @@ static void UpdateSnapPreviewOverlay(WPARAM wParam, LPARAM lParam) {
     int w = (int)(short)LOWORD(lParam);
     int h = (int)(short)HIWORD(lParam);
     if (w <= 0 || h <= 0) {
+        KillTimer(g_hPreviewWnd, 1);
         ShowWindow(g_hPreviewWnd, SW_HIDE);
         return;
     }
@@ -872,6 +999,7 @@ static void UpdateSnapPreviewOverlay(WPARAM wParam, LPARAM lParam) {
         x + inset, y + inset,
         MaxL(32, w - inset * 2), MaxL(32, h - inset * 2),
         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetTimer(g_hPreviewWnd, 1, 120, NULL);
 }
 
 // --- Native Win32 Settings Dashboard & Live Monitor Map ---
@@ -914,15 +1042,19 @@ static bool IsNvSmartMaxDllPresent() {
     WIN32_FIND_DATAW fd;
     HANDLE hFind = FindFirstFileW(L"C:\\Windows\\System32\\DriverStore\\FileRepository\\nv_dispi.inf_amd64_*", &fd);
     if (hFind == INVALID_HANDLE_VALUE) return false;
+    static const wchar_t* const kNvBins[] = { L"nvsmartmax64.dll", L"nvsmartmax.dll", L"nvsmartmaxapp64.exe", L"nvsmartmaxapp.exe" };
     bool active = false;
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            wchar_t testPath[MAX_PATH];
-            swprintf_s(testPath, MAX_PATH, L"C:\\Windows\\System32\\DriverStore\\FileRepository\\%s\\nvsmartmax64.dll", fd.cFileName);
-            if (GetFileAttributesW(testPath) != INVALID_FILE_ATTRIBUTES) {
-                active = true;
-                break;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != L'.') {
+            for (size_t i = 0; i < sizeof(kNvBins) / sizeof(kNvBins[0]); ++i) {
+                wchar_t testPath[MAX_PATH];
+                swprintf_s(testPath, MAX_PATH, L"C:\\Windows\\System32\\DriverStore\\FileRepository\\%s\\%s", fd.cFileName, kNvBins[i]);
+                if (GetFileAttributesW(testPath) != INVALID_FILE_ATTRIBUTES) {
+                    active = true;
+                    break;
+                }
             }
+            if (active) break;
         }
     } while (FindNextFileW(hFind, &fd));
     FindClose(hFind);
@@ -962,9 +1094,9 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box, UINT dpi) {
     HGDIOBJ oldFont = SelectObject(hdc, g_hFontBold);
     SetTextColor(hdc, RGB(240, 246, 255));
     RECT titleRc = { box.left + ScalePx(22, dpi), box.top + ScalePx(12, dpi), box.right - ScalePx(290, dpi), box.top + ScalePx(36, dpi) };
-    DrawTextW(hdc, L"SurroundSplit v2.0.1 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(hdc, L"SurroundSplit v2.0.3 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
-    bool nvBugActive = IsNvSmartMaxDllPresent();
+    bool nvBugActive = g_nvBugActive;
     RECT pillRc = { box.right - ScalePx(276, dpi), box.top + ScalePx(11, dpi), box.right - ScalePx(22, dpi), box.top + ScalePx(35, dpi) };
     HBRUSH pillBr = CreateSolidBrush(nvBugActive ? RGB(68, 42, 16) : RGB(16, 56, 42));
     HPEN pillPen  = CreatePen(PS_SOLID, 1, nvBugActive ? RGB(210, 140, 45) : RGB(46, 160, 108));
@@ -1128,74 +1260,139 @@ static void LaunchFixNvSmartMax() {
     }
 }
 
+enum StaticLabelId {
+    IDC_LBL_GRID     = 2101,
+    IDC_LBL_BEZELGAP = 2102,
+    IDC_LBL_SPANMOD  = 2103,
+    IDC_LBL_TOGGLE   = 2104,
+    IDC_LBL_EXCLUDED = 2105
+};
+
 static HWND AddChildCtrl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
     HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, parent, (HMENU)(UINT_PTR)id, GetModuleHandleW(NULL), NULL);
     if (c && g_hFontUi) SendMessageW(c, WM_SETFONT, (WPARAM)g_hFontUi, TRUE);
     return c;
 }
 
+static void RebuildUiFontsAndLayout(HWND hwnd, UINT dpi) {
+    HFONT oldUi = g_hFontUi, oldBold = g_hFontBold, oldSmall = g_hFontSmall;
+    g_hFontUi    = CreateFontW(-ScalePx(13, dpi), 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_hFontBold  = CreateFontW(-ScalePx(15, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_hFontSmall = CreateFontW(-ScalePx(12, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+
+    int xL    = ScalePx(22, dpi);
+    int fullW = ScalePx(676, dpi);
+    int rowH  = ScalePx(23, dpi);
+    int stepY = ScalePx(26, dpi);
+    int y     = ScalePx(160, dpi);
+
+    struct CtrlBox { int id; int x, y, w, h; };
+    CtrlBox boxes[] = {
+        { IDC_CHK_ENABLED,    xL, y + stepY * 0, fullW, rowH },
+        { IDC_CHK_SPLITMAX,   xL, y + stepY * 1, fullW, rowH },
+        { IDC_CHK_SPLITFS,    xL, y + stepY * 2, fullW, rowH },
+        { IDC_CHK_ZEROSPILL,  xL, y + stepY * 3, fullW, rowH },
+        { IDC_CHK_BEZELSPAWN, xL, y + stepY * 4, fullW, rowH },
+        { IDC_CHK_DRAGSNAP,   xL, y + stepY * 5, fullW, rowH },
+        { IDC_CHK_MOVEKEYS,   xL, y + stepY * 6, fullW, rowH },
+        { IDC_CHK_SNAPKEYS,   xL, y + stepY * 7, fullW, rowH },
+        { IDC_CHK_TRAYICON,   xL,                y + stepY * 8, ScalePx(325, dpi), rowH },
+        { IDC_CHK_AUTONV,     ScalePx(360, dpi), y + stepY * 8, ScalePx(338, dpi), rowH }
+    };
+    for (size_t i = 0; i < sizeof(boxes) / sizeof(boxes[0]); ++i) {
+        HWND c = GetDlgItem(hwnd, boxes[i].id);
+        if (c) {
+            SendMessageW(c, WM_SETFONT, (WPARAM)g_hFontUi, FALSE);
+            SetWindowPos(c, NULL, boxes[i].x, boxes[i].y, boxes[i].w, boxes[i].h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    y += stepY * 8 + ScalePx(36, dpi);
+
+    CtrlBox tail[] = {
+        { IDC_LBL_GRID,     xL,                y + ScalePx(4, dpi), ScalePx(168, dpi), ScalePx(22, dpi) },
+        { IDC_CMB_GRID,     ScalePx(194, dpi), y,                   ScalePx(266, dpi), ScalePx(180, dpi) },
+        { IDC_LBL_BEZELGAP, ScalePx(480, dpi), y + ScalePx(4, dpi), ScalePx(118, dpi), ScalePx(22, dpi) },
+        { IDC_EDT_BEZELGAP, ScalePx(602, dpi), y,                   ScalePx(96, dpi),  ScalePx(25, dpi) },
+        { IDC_LBL_SPANMOD,  xL,                y + ScalePx(40, dpi),ScalePx(168, dpi), ScalePx(22, dpi) },
+        { IDC_CMB_SPANMOD,  ScalePx(194, dpi), y + ScalePx(36, dpi),ScalePx(266, dpi), ScalePx(180, dpi) },
+        { IDC_LBL_TOGGLE,   ScalePx(480, dpi), y + ScalePx(40, dpi),ScalePx(218, dpi), ScalePx(22, dpi) },
+        { IDC_LBL_EXCLUDED, xL,                y + ScalePx(76, dpi),ScalePx(168, dpi), ScalePx(22, dpi) },
+        { IDC_EDT_EXCLUDED, ScalePx(194, dpi), y + ScalePx(72, dpi),ScalePx(504, dpi), ScalePx(25, dpi) },
+        { IDC_BTN_SAVE,     xL,                y + ScalePx(114, dpi),ScalePx(174, dpi),ScalePx(34, dpi) },
+        { IDC_BTN_GATHER,   ScalePx(208, dpi), y + ScalePx(114, dpi),ScalePx(154, dpi),ScalePx(34, dpi) },
+        { IDC_BTN_FIXNV,    ScalePx(374, dpi), y + ScalePx(114, dpi),ScalePx(174, dpi),ScalePx(34, dpi) },
+        { IDC_BTN_CLOSE,    ScalePx(560, dpi), y + ScalePx(114, dpi),ScalePx(138, dpi),ScalePx(34, dpi) }
+    };
+    for (size_t i = 0; i < sizeof(tail) / sizeof(tail[0]); ++i) {
+        HWND c = GetDlgItem(hwnd, tail[i].id);
+        if (c) {
+            SendMessageW(c, WM_SETFONT, (WPARAM)g_hFontUi, FALSE);
+            SetWindowPos(c, NULL, tail[i].x, tail[i].y, tail[i].w, tail[i].h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    if (oldUi)    DeleteObject(oldUi);
+    if (oldBold)  DeleteObject(oldBold);
+    if (oldSmall) DeleteObject(oldSmall);
+}
+
 static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     if (uMsg == WM_CREATE) {
         UINT dpi = GetUiDpiForHwnd(hwnd);
-        if (g_hFontUi)    { DeleteObject(g_hFontUi);    g_hFontUi = NULL; }
-        if (g_hFontBold)  { DeleteObject(g_hFontBold);  g_hFontBold = NULL; }
-        if (g_hFontSmall) { DeleteObject(g_hFontSmall); g_hFontSmall = NULL; }
+        AddChildCtrl(hwnd, L"BUTTON", L"Enable SurroundSplit (Master Switch)",                                   BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_ENABLED);
+        AddChildCtrl(hwnd, L"BUTTON", L"Single-Monitor Maximize (True WS_MAXIMIZE with zero flash)",             BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_SPLITMAX);
+        AddChildCtrl(hwnd, L"BUTTON", L"Single-Monitor Fullscreen && F11 (YouTube, browsers && apps)",           BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_SPLITFS);
+        AddChildCtrl(hwnd, L"BUTTON", L"Zero-Spill Seamless Borders (Eliminate 10px bezel overhang)",            BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_ZEROSPILL);
+        AddChildCtrl(hwnd, L"BUTTON", L"Auto-Center Popups && New Apps Spawning Across Bezel Seams",             BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_BEZELSPAWN);
+        AddChildCtrl(hwnd, L"BUTTON", L"Live Aero-Snap Preview && Mouse Drag-Snap at Inner Bezels",              BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_DRAGSNAP);
+        AddChildCtrl(hwnd, L"BUTTON", L"Monitor Hop && Power Hotkeys (Ctrl+Alt+L/R, Win+Alt+S/C/T/Home)",        BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_MOVEKEYS);
+        AddChildCtrl(hwnd, L"BUTTON", L"Per-Monitor Half && Quarter Tiling Hotkeys (Ctrl+Alt+Up/Dn && +Shift)",  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_SNAPKEYS);
+        AddChildCtrl(hwnd, L"BUTTON", L"Show SurroundSplit Icon in System Tray",                                 BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_TRAYICON);
+        AddChildCtrl(hwnd, L"BUTTON", L"Auto-Heal Taskbar After Driver Updates",                                 BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_AUTONV);
 
-        g_hFontUi    = CreateFontW(-ScalePx(13, dpi), 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        g_hFontBold  = CreateFontW(-ScalePx(15, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        g_hFontSmall = CreateFontW(-ScalePx(12, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-
-        int xL   = ScalePx(22, dpi);
-        int fullW= ScalePx(676, dpi);
-        int rowH = ScalePx(23, dpi);
-        int stepY= ScalePx(26, dpi);
-        int y    = ScalePx(160, dpi);
-
-        AddChildCtrl(hwnd, L"BUTTON", L"Enable SurroundSplit (Master Switch)",                                   BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_ENABLED);    y += stepY;
-        AddChildCtrl(hwnd, L"BUTTON", L"Single-Monitor Maximize (True WS_MAXIMIZE with zero flash)",             BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_SPLITMAX);   y += stepY;
-        AddChildCtrl(hwnd, L"BUTTON", L"Single-Monitor Fullscreen && F11 (YouTube, browsers && apps)",           BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_SPLITFS);    y += stepY;
-        AddChildCtrl(hwnd, L"BUTTON", L"Zero-Spill Seamless Borders (Eliminate 10px bezel overhang)",            BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_ZEROSPILL);  y += stepY;
-        AddChildCtrl(hwnd, L"BUTTON", L"Auto-Center Popups && New Apps Spawning Across Bezel Seams",             BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_BEZELSPAWN); y += stepY;
-        AddChildCtrl(hwnd, L"BUTTON", L"Live Aero-Snap Preview && Mouse Drag-Snap at Inner Bezels",              BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_DRAGSNAP);   y += stepY;
-        AddChildCtrl(hwnd, L"BUTTON", L"Monitor Hop && Power Hotkeys (Ctrl+Alt+L/R, Win+Alt+S/C/T/Home)",        BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_MOVEKEYS);   y += stepY;
-        AddChildCtrl(hwnd, L"BUTTON", L"Per-Monitor Half && Quarter Tiling Hotkeys (Ctrl+Alt+Up/Dn && +Shift)",  BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_SNAPKEYS);   y += stepY;
-        AddChildCtrl(hwnd, L"BUTTON", L"Show SurroundSplit Icon in System Tray",                                 BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, ScalePx(325, dpi), rowH, IDC_CHK_TRAYICON);
-        AddChildCtrl(hwnd, L"BUTTON", L"Auto-Heal Taskbar After Driver Updates",                                 BS_AUTOCHECKBOX | WS_TABSTOP, ScalePx(360, dpi), y, ScalePx(338, dpi), rowH, IDC_CHK_AUTONV);
-        y += ScalePx(36, dpi);
-
-        AddChildCtrl(hwnd, L"STATIC", L"Surround Grid Layout:", SS_NOPREFIX, xL, y + ScalePx(4, dpi), ScalePx(168, dpi), ScalePx(22, dpi), 0);
-        HWND hGrid = AddChildCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ScalePx(194, dpi), y, ScalePx(266, dpi), ScalePx(180, dpi), IDC_CMB_GRID);
+        AddChildCtrl(hwnd, L"STATIC", L"Surround Grid Layout:", SS_NOPREFIX, 0, 0, 10, 10, IDC_LBL_GRID);
+        HWND hGrid = AddChildCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 0, 10, 100, IDC_CMB_GRID);
         SendMessageW(hGrid, CB_ADDSTRING, 0, (LPARAM)L"Auto-Detect (1x2 / 1x3 / 1x4)");
         SendMessageW(hGrid, CB_ADDSTRING, 0, (LPARAM)L"Force 1x2 (2 Monitors)");
         SendMessageW(hGrid, CB_ADDSTRING, 0, (LPARAM)L"Force 1x3 (3 Monitors)");
         SendMessageW(hGrid, CB_ADDSTRING, 0, (LPARAM)L"Force 1x4 (4 Monitors)");
 
-        AddChildCtrl(hwnd, L"STATIC", L"Bezel Gap (px):", SS_NOPREFIX, ScalePx(480, dpi), y + ScalePx(4, dpi), ScalePx(118, dpi), ScalePx(22, dpi), 0);
-        HWND hGap = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP, ScalePx(602, dpi), y, ScalePx(96, dpi), ScalePx(25, dpi), hwnd, (HMENU)IDC_EDT_BEZELGAP, GetModuleHandleW(NULL), NULL);
-        if (hGap && g_hFontUi) SendMessageW(hGap, WM_SETFONT, (WPARAM)g_hFontUi, TRUE);
-        y += ScalePx(36, dpi);
+        AddChildCtrl(hwnd, L"STATIC", L"Bezel Gap (px):", SS_NOPREFIX, 0, 0, 10, 10, IDC_LBL_BEZELGAP);
+        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP, 0, 0, 10, 10, hwnd, (HMENU)IDC_EDT_BEZELGAP, GetModuleHandleW(NULL), NULL);
 
-        AddChildCtrl(hwnd, L"STATIC", L"Multi-Monitor Span Key:", SS_NOPREFIX, xL, y + ScalePx(4, dpi), ScalePx(168, dpi), ScalePx(22, dpi), 0);
-        HWND hMod = AddChildCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ScalePx(194, dpi), y, ScalePx(266, dpi), ScalePx(180, dpi), IDC_CMB_SPANMOD);
+        AddChildCtrl(hwnd, L"STATIC", L"Multi-Monitor Span Key:", SS_NOPREFIX, 0, 0, 10, 10, IDC_LBL_SPANMOD);
+        HWND hMod = AddChildCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 0, 10, 100, IDC_CMB_SPANMOD);
         SendMessageW(hMod, CB_ADDSTRING, 0, (LPARAM)L"Hold Shift (+Maximize / Fullscreen)");
         SendMessageW(hMod, CB_ADDSTRING, 0, (LPARAM)L"Hold Ctrl (+Maximize / Fullscreen)");
         SendMessageW(hMod, CB_ADDSTRING, 0, (LPARAM)L"Hold Alt (+Maximize / Fullscreen)");
         SendMessageW(hMod, CB_ADDSTRING, 0, (LPARAM)L"Disabled");
 
-        AddChildCtrl(hwnd, L"STATIC", L"Toggle: Shift+F11 / Win+Alt+S", SS_NOPREFIX, ScalePx(480, dpi), y + ScalePx(4, dpi), ScalePx(218, dpi), ScalePx(22, dpi), 0);
-        y += ScalePx(36, dpi);
+        AddChildCtrl(hwnd, L"STATIC", L"Toggle: Shift+F11 / Win+Alt+S", SS_NOPREFIX, 0, 0, 10, 10, IDC_LBL_TOGGLE);
+        AddChildCtrl(hwnd, L"STATIC", L"Excluded Apps (.exe):", SS_NOPREFIX, 0, 0, 10, 10, IDC_LBL_EXCLUDED);
+        CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 0, 0, 10, 10, hwnd, (HMENU)IDC_EDT_EXCLUDED, GetModuleHandleW(NULL), NULL);
 
-        AddChildCtrl(hwnd, L"STATIC", L"Excluded Apps (.exe):", SS_NOPREFIX, xL, y + ScalePx(4, dpi), ScalePx(168, dpi), ScalePx(22, dpi), 0);
-        HWND hExcl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, ScalePx(194, dpi), y, ScalePx(504, dpi), ScalePx(25, dpi), hwnd, (HMENU)IDC_EDT_EXCLUDED, GetModuleHandleW(NULL), NULL);
-        if (hExcl && g_hFontUi) SendMessageW(hExcl, WM_SETFONT, (WPARAM)g_hFontUi, TRUE);
-        y += ScalePx(42, dpi);
+        AddChildCtrl(hwnd, L"BUTTON", L"Save && Apply Live",  BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 0, 10, 10, IDC_BTN_SAVE);
+        AddChildCtrl(hwnd, L"BUTTON", L"Gather Stranded",     BS_PUSHBUTTON | WS_TABSTOP,    0, 0, 10, 10, IDC_BTN_GATHER);
+        AddChildCtrl(hwnd, L"BUTTON", L"Fix NVIDIA Taskbar",  BS_PUSHBUTTON | WS_TABSTOP,    0, 0, 10, 10, IDC_BTN_FIXNV);
+        AddChildCtrl(hwnd, L"BUTTON", L"Close",               BS_PUSHBUTTON | WS_TABSTOP,    0, 0, 10, 10, IDC_BTN_CLOSE);
 
-        int btnH = ScalePx(34, dpi);
-        AddChildCtrl(hwnd, L"BUTTON", L"Save && Apply Live",  BS_DEFPUSHBUTTON | WS_TABSTOP, xL,                y, ScalePx(174, dpi), btnH, IDC_BTN_SAVE);
-        AddChildCtrl(hwnd, L"BUTTON", L"Gather Stranded",     BS_PUSHBUTTON | WS_TABSTOP,    ScalePx(208, dpi), y, ScalePx(154, dpi), btnH, IDC_BTN_GATHER);
-        AddChildCtrl(hwnd, L"BUTTON", L"Fix NVIDIA Taskbar",  BS_PUSHBUTTON | WS_TABSTOP,    ScalePx(374, dpi), y, ScalePx(174, dpi), btnH, IDC_BTN_FIXNV);
-        AddChildCtrl(hwnd, L"BUTTON", L"Close",               BS_PUSHBUTTON | WS_TABSTOP,    ScalePx(560, dpi), y, ScalePx(138, dpi), btnH, IDC_BTN_CLOSE);
+        RebuildUiFontsAndLayout(hwnd, dpi);
         return 0;
+    }
+    if (uMsg == 0x02E0 /* WM_DPICHANGED */ && lParam != 0) {
+        UINT newDpi = HIWORD(wParam);
+        RECT* prc = (RECT*)lParam;
+        SetWindowPos(hwnd, NULL, prc->left, prc->top, prc->right - prc->left, prc->bottom - prc->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        RebuildUiFontsAndLayout(hwnd, newDpi);
+        InvalidateRect(hwnd, NULL, TRUE);
+        return 0;
+    }
+    if (uMsg == WM_ACTIVATE && LOWORD(wParam) != WA_INACTIVE) {
+        bool latestNv = IsNvSmartMaxDllPresent();
+        if (latestNv != g_nvBugActive) {
+            g_nvBugActive = latestNv;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
     }
     if (uMsg == WM_CTLCOLORSTATIC || uMsg == WM_CTLCOLORBTN) {
         HDC hdc = (HDC)wParam;
@@ -1272,10 +1469,11 @@ static void OpenSettingsWindow() {
 
         g_hSettingsWnd = CreateWindowExW(
             0, L"SurroundSplitSettingsWnd",
-            L"SurroundSplit v2.0.1 \u2014 Settings & Multi-Monitor Dashboard",
+            L"SurroundSplit v2.0.3 \u2014 Settings & Multi-Monitor Dashboard",
             style, startX, startY, winW, winH,
             NULL, NULL, hInst, NULL);
     }
+    g_nvBugActive = IsNvSmartMaxDllPresent();
     LoadHostConfig();
     PopulateSettingsControls();
     ShowWindow(g_hSettingsWnd, SW_SHOWNORMAL);
@@ -1420,7 +1618,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     bool wantOpenGui = (lpCmdLine && (wcsstr(lpCmdLine, L"--settings") != NULL || wcsstr(lpCmdLine, L"-settings") != NULL));
     UINT msgOpenGui = RegisterWindowMessageW(L"SurroundSplit_OpenGuiMsg");
 #else
-    (void)lpCmdLine;
+    (void)hInst;
+    HANDLE hParentProc = NULL;
+    if (lpCmdLine) {
+        const wchar_t* pFlag = wcsstr(lpCmdLine, L"--parent ");
+        if (pFlag) {
+            DWORD parentPid = (DWORD)_wtol(pFlag + 9);
+            if (parentPid != 0) {
+                hParentProc = OpenProcess(SYNCHRONIZE, FALSE, parentPid);
+            }
+        }
+    }
     const wchar_t* kMutexName    = L"Local\\SurroundSplitHost32_Mutex";
     const wchar_t* kDefaultDll   = L"SurroundSplit32.dll";
     const wchar_t* kStateDllKey  = L"ActiveDll32";
@@ -1434,12 +1642,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
             if (hExisting) PostMessageW(hExisting, msgOpenGui, 0, 0);
         }
 #endif
+#ifndef _WIN64
+        if (hParentProc) CloseHandle(hParentProc);
+#endif
         if (hMutex) CloseHandle(hMutex);
         return 0;
     }
 
     HANDLE hQuitEvent = CreateEventW(NULL, TRUE, FALSE, L"Local\\SurroundSplit_QuitEvent");
     if (!hQuitEvent) {
+#ifndef _WIN64
+        if (hParentProc) CloseHandle(hParentProc);
+#endif
         CloseHandle(hMutex);
         return 1;
     }
@@ -1470,6 +1684,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     HMODULE hDll = LoadLibraryW(dllPath);
     if (!hDll) {
+#ifndef _WIN64
+        if (hParentProc) CloseHandle(hParentProc);
+#endif
         CloseHandle(hQuitEvent);
         CloseHandle(hMutex);
         return 2;
@@ -1479,6 +1696,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     if (!pCallWnd) pCallWnd = (HOOKPROC)GetProcAddress(hDll, "_CallWndProcHook@12");
 
     if (!pCallWnd) {
+#ifndef _WIN64
+        if (hParentProc) CloseHandle(hParentProc);
+#endif
         FreeLibrary(hDll);
         CloseHandle(hQuitEvent);
         CloseHandle(hMutex);
@@ -1512,6 +1732,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     RegisterClassExW(&wc);
 
     g_hTrayWnd = CreateWindowExW(0, L"SurroundSplitTrayWnd", L"SurroundSplit", 0, 0, 0, 0, 0, NULL, NULL, hInst, NULL);
+    AllowUipiMessage(g_hTrayWnd, g_msgSnapPreview);
+    AllowUipiMessage(g_hTrayWnd, g_msgOpenGui);
     EnsurePreviewWindow(hInst);
 
     HICON hTrayIcon = ExtractIconW(hInst, L"imageres.dll", 109);
@@ -1536,7 +1758,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
         ZeroMemory(&si, sizeof(si));
         ZeroMemory(&pi, sizeof(pi));
         si.cb = sizeof(si);
-        if (CreateProcessW(host32Path, NULL, NULL, NULL, FALSE, 0, NULL, dirPath, &si, &pi)) {
+        wchar_t cmd32[MAX_PATH + 64];
+        swprintf_s(cmd32, MAX_PATH + 64, L"\"%s\" --parent %lu", host32Path, GetCurrentProcessId());
+        if (CreateProcessW(host32Path, cmd32, NULL, NULL, FALSE, 0, NULL, dirPath, &si, &pi)) {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }
@@ -1549,12 +1773,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     EnumWindows(BroadcastMsgEnumProc, (LPARAM)msgAttach);
 
+    HANDLE waitHandles[2] = { hQuitEvent, NULL };
+    DWORD  waitCount = 1;
+#ifndef _WIN64
+    if (hParentProc) {
+        waitHandles[1] = hParentProc;
+        waitCount = 2;
+    }
+#endif
     bool running = true;
     while (running) {
-        DWORD wait = MsgWaitForMultipleObjects(1, &hQuitEvent, FALSE, INFINITE, QS_ALLINPUT);
-        if (wait == WAIT_OBJECT_0) {
+        DWORD wait = MsgWaitForMultipleObjects(waitCount, waitHandles, FALSE, INFINITE, QS_ALLINPUT);
+        if (wait < WAIT_OBJECT_0 + waitCount) {
             running = false;
-        } else if (wait == WAIT_OBJECT_0 + 1) {
+        } else if (wait == WAIT_OBJECT_0 + waitCount) {
             MSG msg;
             while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) {
@@ -1611,6 +1843,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     DWORD_PTR res = 0;
     SendMessageTimeoutW(HWND_BROADCAST, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 50, &res);
     FreeLibrary(hDll);
+#ifndef _WIN64
+    if (hParentProc) CloseHandle(hParentProc);
+#endif
     CloseHandle(hQuitEvent);
     CloseHandle(hMutex);
     return 0;
