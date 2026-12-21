@@ -32,6 +32,9 @@
 #ifndef ICC_STANDARD_CLASSES
 #define ICC_STANDARD_CLASSES 0x00004000
 #endif
+#ifndef SS_NOPREFIX
+#define SS_NOPREFIX 0x00000080L
+#endif
 
 static BOOL CALLBACK BroadcastMsgEnumProc(HWND hwnd, LPARAM lParam) {
     DWORD_PTR res = 0;
@@ -219,8 +222,8 @@ static void UpdateTrayIcon() {
     if (!g_hTrayWnd) return;
     if (g_hcfg.trayIcon) {
         wcscpy_s(g_nid.szTip, g_hcfg.enabled
-            ? L"SurroundSplit v2.0 (Active — Double-click for Settings)"
-            : L"SurroundSplit v2.0 (Paused — Double-click for Settings)");
+            ? L"SurroundSplit v2.0.1 (Active - Double-click for Settings)"
+            : L"SurroundSplit v2.0.1 (Paused - Double-click for Settings)");
         if (!g_trayAdded) {
             g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &g_nid) == TRUE);
         } else {
@@ -533,6 +536,7 @@ static void HandleMoveColumnHotkey(int delta) {
 
     RECT rc;
     if (!GetWindowRect(fg, &rc)) return;
+    int monW = full.rcMonitor.right - full.rcMonitor.left;
     int monH = full.rcMonitor.bottom - full.rcMonitor.top;
     int colW = monW / cols;
     int w = rc.right - rc.left;
@@ -925,33 +929,69 @@ static bool IsNvSmartMaxDllPresent() {
     return active;
 }
 
-static void DrawMonitorMapBanner(HDC hdc, const RECT& box) {
-    HBRUSH bgBr = CreateSolidBrush(RGB(20, 26, 36));
+static UINT GetUiDpiForHwnd(HWND hwnd) {
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    if (hUser) {
+        typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+        PFN_GetDpiForWindow fn = (PFN_GetDpiForWindow)GetProcAddress(hUser, "GetDpiForWindow");
+        if (fn && hwnd) {
+            UINT d = fn(hwnd);
+            if (d >= 96) return d;
+        }
+    }
+    HDC screen = GetDC(NULL);
+    UINT dpi = 96;
+    if (screen) {
+        int logX = GetDeviceCaps(screen, LOGPIXELSX);
+        if (logX >= 96) dpi = (UINT)logX;
+        ReleaseDC(NULL, screen);
+    }
+    return dpi;
+}
+
+static int ScalePx(int px, UINT dpi) {
+    return MulDiv(px, (int)dpi, 96);
+}
+
+static void DrawMonitorMapBanner(HDC hdc, const RECT& box, UINT dpi) {
+    HBRUSH bgBr = CreateSolidBrush(RGB(18, 24, 34));
     FillRect(hdc, &box, bgBr);
     DeleteObject(bgBr);
 
     SetBkMode(hdc, TRANSPARENT);
     HGDIOBJ oldFont = SelectObject(hdc, g_hFontBold);
-    SetTextColor(hdc, RGB(238, 244, 252));
-    RECT titleRc = { box.left + 16, box.top + 10, box.right - 16, box.top + 32 };
-    DrawTextW(hdc, L"SurroundSplit v2.0 — Live Multi-Monitor Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE);
+    SetTextColor(hdc, RGB(240, 246, 255));
+    RECT titleRc = { box.left + ScalePx(22, dpi), box.top + ScalePx(12, dpi), box.right - ScalePx(290, dpi), box.top + ScalePx(36, dpi) };
+    DrawTextW(hdc, L"SurroundSplit v2.0.1 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     bool nvBugActive = IsNvSmartMaxDllPresent();
+    RECT pillRc = { box.right - ScalePx(276, dpi), box.top + ScalePx(11, dpi), box.right - ScalePx(22, dpi), box.top + ScalePx(35, dpi) };
+    HBRUSH pillBr = CreateSolidBrush(nvBugActive ? RGB(68, 42, 16) : RGB(16, 56, 42));
+    HPEN pillPen  = CreatePen(PS_SOLID, 1, nvBugActive ? RGB(210, 140, 45) : RGB(46, 160, 108));
+    HGDIOBJ oldP  = SelectObject(hdc, pillPen);
+    HGDIOBJ oldB  = SelectObject(hdc, pillBr);
+    RoundRect(hdc, pillRc.left, pillRc.top, pillRc.right, pillRc.bottom, ScalePx(10, dpi), ScalePx(10, dpi));
+    SelectObject(hdc, oldB);
+    SelectObject(hdc, oldP);
+    DeleteObject(pillBr);
+    DeleteObject(pillPen);
+
     SelectObject(hdc, g_hFontSmall);
-    SetTextColor(hdc, nvBugActive ? RGB(255, 180, 70) : RGB(86, 224, 152));
-    RECT badgeRc = { box.left + 16, box.top + 12, box.right - 16, box.top + 32 };
+    SetTextColor(hdc, nvBugActive ? RGB(255, 196, 92) : RGB(104, 236, 166));
     DrawTextW(
         hdc,
-        nvBugActive ? L"NVIDIA nvsmartmax: Active (Click Fix Taskbar)" : L"Spanned Taskbar: Unlocked (nvsmartmax disabled)",
-        -1, &badgeRc, DT_RIGHT | DT_SINGLELINE);
+        nvBugActive ? L"nvsmartmax Active (Click Fix Taskbar)" : L"Spanned Taskbar: Unlocked",
+        -1, &pillRc, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 
     MonList ml;
     ZeroMemory(&ml, sizeof(ml));
     EnumDisplayMonitors(NULL, NULL, CollectMonEnumProc, (LPARAM)&ml);
 
     if (ml.count > 0 && ml.maxX > ml.minX && ml.maxY > ml.minY) {
-        int availW = (box.right - box.left) - 48;
-        int availH = (box.bottom - box.top) - 52;
+        int padX = ScalePx(48, dpi);
+        int topOff = ScalePx(44, dpi);
+        int availW = (box.right - box.left) - padX;
+        int availH = (box.bottom - box.top) - ScalePx(56, dpi);
         double sx = (double)availW / (double)(ml.maxX - ml.minX);
         double sy = (double)availH / (double)(ml.maxY - ml.minY);
         double scale = (sx < sy) ? sx : sy;
@@ -959,7 +999,7 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box) {
         int drawTotalW = (int)((ml.maxX - ml.minX) * scale);
         int drawTotalH = (int)((ml.maxY - ml.minY) * scale);
         int originX = box.left + ((box.right - box.left) - drawTotalW) / 2;
-        int originY = box.top + 38 + (availH - drawTotalH) / 2;
+        int originY = box.top + topOff + (availH - drawTotalH) / 2;
 
         for (int i = 0; i < ml.count; ++i) {
             const MonEntry& e = ml.items[i];
@@ -978,6 +1018,7 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box) {
             HGDIOBJ oldBr  = SelectObject(hdc, GetStockObject(NULL_BRUSH));
             Rectangle(hdc, mrc.left, mrc.top, mrc.right, mrc.bottom);
 
+            int textOffset = ScalePx(15, dpi);
             if (e.cols > 1) {
                 HPEN dashPen = CreatePen(PS_DOT, 1, RGB(0, 224, 255));
                 SelectObject(hdc, dashPen);
@@ -993,8 +1034,8 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box) {
                     }
                     wchar_t lbl[64];
                     swprintf_s(lbl, 64, L"Surround %d\n%dx%d", c + 1, monPxW, monPxH);
-                    RECT crc = { cx1 + 4, mrc.top + (mrc.bottom - mrc.top) / 2 - 14, cx2 - 4, mrc.bottom - 4 };
-                    SetTextColor(hdc, RGB(220, 246, 255));
+                    RECT crc = { cx1 + 4, mrc.top + (mrc.bottom - mrc.top) / 2 - textOffset, cx2 - 4, mrc.bottom - 4 };
+                    SetTextColor(hdc, RGB(224, 248, 255));
                     DrawTextW(hdc, lbl, -1, &crc, DT_CENTER | DT_NOPREFIX);
                 }
                 SelectObject(hdc, borderPen);
@@ -1002,8 +1043,8 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box) {
             } else {
                 wchar_t lbl[64];
                 swprintf_s(lbl, 64, L"Display\n%dx%d", e.rc.right - e.rc.left, e.rc.bottom - e.rc.top);
-                RECT crc = { mrc.left + 4, mrc.top + (mrc.bottom - mrc.top) / 2 - 14, mrc.right - 4, mrc.bottom - 4 };
-                SetTextColor(hdc, RGB(195, 206, 222));
+                RECT crc = { mrc.left + 4, mrc.top + (mrc.bottom - mrc.top) / 2 - textOffset, mrc.right - 4, mrc.bottom - 4 };
+                SetTextColor(hdc, RGB(198, 210, 226));
                 DrawTextW(hdc, lbl, -1, &crc, DT_CENTER | DT_NOPREFIX);
             }
 
@@ -1095,55 +1136,65 @@ static HWND AddChildCtrl(HWND parent, const wchar_t* cls, const wchar_t* text, D
 
 static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
     if (uMsg == WM_CREATE) {
-        if (!g_hFontUi) {
-            g_hFontUi    = CreateFontW(-14, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-            g_hFontBold  = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-            g_hFontSmall = CreateFontW(-12, 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-        }
+        UINT dpi = GetUiDpiForHwnd(hwnd);
+        if (g_hFontUi)    { DeleteObject(g_hFontUi);    g_hFontUi = NULL; }
+        if (g_hFontBold)  { DeleteObject(g_hFontBold);  g_hFontBold = NULL; }
+        if (g_hFontSmall) { DeleteObject(g_hFontSmall); g_hFontSmall = NULL; }
 
-        int y = 148;
-        AddChildCtrl(hwnd, L"BUTTON", L"Enable SurroundSplit (Master Switch)",                        BS_AUTOCHECKBOX | WS_TABSTOP, 20, y, 560, 22, IDC_CHK_ENABLED);    y += 25;
-        AddChildCtrl(hwnd, L"BUTTON", L"Single-Monitor Maximize (True WS_MAXIMIZE with zero flash)",  BS_AUTOCHECKBOX | WS_TABSTOP, 20, y, 560, 22, IDC_CHK_SPLITMAX);   y += 25;
-        AddChildCtrl(hwnd, L"BUTTON", L"Single-Monitor Fullscreen & F11 (YouTube, browsers & apps)",  BS_AUTOCHECKBOX | WS_TABSTOP, 20, y, 560, 22, IDC_CHK_SPLITFS);    y += 25;
-        AddChildCtrl(hwnd, L"BUTTON", L"Zero-Spill Seamless Borders (Eliminate 10px bezel overhang)", BS_AUTOCHECKBOX | WS_TABSTOP, 20, y, 560, 22, IDC_CHK_ZEROSPILL);  y += 25;
-        AddChildCtrl(hwnd, L"BUTTON", L"Auto-Center Popups & New Apps Spawning Across Bezel Seams",   BS_AUTOCHECKBOX | WS_TABSTOP, 20, y, 560, 22, IDC_CHK_BEZELSPAWN); y += 25;
-        AddChildCtrl(hwnd, L"BUTTON", L"Live Aero-Snap Preview & Mouse Drag-Snap at Inner Bezels",    BS_AUTOCHECKBOX | WS_TABSTOP, 20, y, 560, 22, IDC_CHK_DRAGSNAP);   y += 25;
-        AddChildCtrl(hwnd, L"BUTTON", L"Monitor Hop & Power Hotkeys (Ctrl+Alt+L/R, Win+Alt+S/C/T/Home)", BS_AUTOCHECKBOX | WS_TABSTOP, 20, y, 560, 22, IDC_CHK_MOVEKEYS); y += 25;
-        AddChildCtrl(hwnd, L"BUTTON", L"Per-Monitor Half & Quarter Tiling Hotkeys (Ctrl+Alt+Up/Dn & +Shift)", BS_AUTOCHECKBOX | WS_TABSTOP, 20, y, 560, 22, IDC_CHK_SNAPKEYS); y += 25;
-        AddChildCtrl(hwnd, L"BUTTON", L"Show SurroundSplit Icon in Windows System Tray",              BS_AUTOCHECKBOX | WS_TABSTOP, 20, y, 290, 22, IDC_CHK_TRAYICON);
-        AddChildCtrl(hwnd, L"BUTTON", L"Auto-Heal Taskbar After Driver Updates",                      BS_AUTOCHECKBOX | WS_TABSTOP, 320, y, 270, 22, IDC_CHK_AUTONV);    y += 34;
+        g_hFontUi    = CreateFontW(-ScalePx(13, dpi), 0, 0, 0, FW_NORMAL,   FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        g_hFontBold  = CreateFontW(-ScalePx(15, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        g_hFontSmall = CreateFontW(-ScalePx(12, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 
-        AddChildCtrl(hwnd, L"STATIC", L"Surround Grid Layout:", 0, 20, y + 3, 150, 20, 0);
-        HWND hGrid = AddChildCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 175, y, 185, 160, IDC_CMB_GRID);
+        int xL   = ScalePx(22, dpi);
+        int fullW= ScalePx(676, dpi);
+        int rowH = ScalePx(23, dpi);
+        int stepY= ScalePx(26, dpi);
+        int y    = ScalePx(160, dpi);
+
+        AddChildCtrl(hwnd, L"BUTTON", L"Enable SurroundSplit (Master Switch)",                                   BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_ENABLED);    y += stepY;
+        AddChildCtrl(hwnd, L"BUTTON", L"Single-Monitor Maximize (True WS_MAXIMIZE with zero flash)",             BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_SPLITMAX);   y += stepY;
+        AddChildCtrl(hwnd, L"BUTTON", L"Single-Monitor Fullscreen && F11 (YouTube, browsers && apps)",           BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_SPLITFS);    y += stepY;
+        AddChildCtrl(hwnd, L"BUTTON", L"Zero-Spill Seamless Borders (Eliminate 10px bezel overhang)",            BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_ZEROSPILL);  y += stepY;
+        AddChildCtrl(hwnd, L"BUTTON", L"Auto-Center Popups && New Apps Spawning Across Bezel Seams",             BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_BEZELSPAWN); y += stepY;
+        AddChildCtrl(hwnd, L"BUTTON", L"Live Aero-Snap Preview && Mouse Drag-Snap at Inner Bezels",              BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_DRAGSNAP);   y += stepY;
+        AddChildCtrl(hwnd, L"BUTTON", L"Monitor Hop && Power Hotkeys (Ctrl+Alt+L/R, Win+Alt+S/C/T/Home)",        BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_MOVEKEYS);   y += stepY;
+        AddChildCtrl(hwnd, L"BUTTON", L"Per-Monitor Half && Quarter Tiling Hotkeys (Ctrl+Alt+Up/Dn && +Shift)",  BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, fullW, rowH, IDC_CHK_SNAPKEYS);   y += stepY;
+        AddChildCtrl(hwnd, L"BUTTON", L"Show SurroundSplit Icon in System Tray",                                 BS_AUTOCHECKBOX | WS_TABSTOP, xL, y, ScalePx(325, dpi), rowH, IDC_CHK_TRAYICON);
+        AddChildCtrl(hwnd, L"BUTTON", L"Auto-Heal Taskbar After Driver Updates",                                 BS_AUTOCHECKBOX | WS_TABSTOP, ScalePx(360, dpi), y, ScalePx(338, dpi), rowH, IDC_CHK_AUTONV);
+        y += ScalePx(36, dpi);
+
+        AddChildCtrl(hwnd, L"STATIC", L"Surround Grid Layout:", SS_NOPREFIX, xL, y + ScalePx(4, dpi), ScalePx(168, dpi), ScalePx(22, dpi), 0);
+        HWND hGrid = AddChildCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ScalePx(194, dpi), y, ScalePx(266, dpi), ScalePx(180, dpi), IDC_CMB_GRID);
         SendMessageW(hGrid, CB_ADDSTRING, 0, (LPARAM)L"Auto-Detect (1x2 / 1x3 / 1x4)");
         SendMessageW(hGrid, CB_ADDSTRING, 0, (LPARAM)L"Force 1x2 (2 Monitors)");
         SendMessageW(hGrid, CB_ADDSTRING, 0, (LPARAM)L"Force 1x3 (3 Monitors)");
         SendMessageW(hGrid, CB_ADDSTRING, 0, (LPARAM)L"Force 1x4 (4 Monitors)");
 
-        AddChildCtrl(hwnd, L"STATIC", L"Bezel Gap (px):", 0, 380, y + 3, 105, 20, 0);
-        HWND hGap = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP, 490, y, 90, 24, hwnd, (HMENU)IDC_EDT_BEZELGAP, GetModuleHandleW(NULL), NULL);
+        AddChildCtrl(hwnd, L"STATIC", L"Bezel Gap (px):", SS_NOPREFIX, ScalePx(480, dpi), y + ScalePx(4, dpi), ScalePx(118, dpi), ScalePx(22, dpi), 0);
+        HWND hGap = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"0", WS_CHILD | WS_VISIBLE | ES_NUMBER | WS_TABSTOP, ScalePx(602, dpi), y, ScalePx(96, dpi), ScalePx(25, dpi), hwnd, (HMENU)IDC_EDT_BEZELGAP, GetModuleHandleW(NULL), NULL);
         if (hGap && g_hFontUi) SendMessageW(hGap, WM_SETFONT, (WPARAM)g_hFontUi, TRUE);
-        y += 34;
+        y += ScalePx(36, dpi);
 
-        AddChildCtrl(hwnd, L"STATIC", L"Multi-Monitor Span Key:", 0, 20, y + 3, 150, 20, 0);
-        HWND hMod = AddChildCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 175, y, 185, 160, IDC_CMB_SPANMOD);
+        AddChildCtrl(hwnd, L"STATIC", L"Multi-Monitor Span Key:", SS_NOPREFIX, xL, y + ScalePx(4, dpi), ScalePx(168, dpi), ScalePx(22, dpi), 0);
+        HWND hMod = AddChildCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, ScalePx(194, dpi), y, ScalePx(266, dpi), ScalePx(180, dpi), IDC_CMB_SPANMOD);
         SendMessageW(hMod, CB_ADDSTRING, 0, (LPARAM)L"Hold Shift (+Maximize / Fullscreen)");
         SendMessageW(hMod, CB_ADDSTRING, 0, (LPARAM)L"Hold Ctrl (+Maximize / Fullscreen)");
         SendMessageW(hMod, CB_ADDSTRING, 0, (LPARAM)L"Hold Alt (+Maximize / Fullscreen)");
         SendMessageW(hMod, CB_ADDSTRING, 0, (LPARAM)L"Disabled");
 
-        AddChildCtrl(hwnd, L"STATIC", L"Span Toggle: Shift+F11 / Win+Alt+S", 0, 375, y + 3, 215, 20, 0);
-        y += 34;
+        AddChildCtrl(hwnd, L"STATIC", L"Toggle: Shift+F11 / Win+Alt+S", SS_NOPREFIX, ScalePx(480, dpi), y + ScalePx(4, dpi), ScalePx(218, dpi), ScalePx(22, dpi), 0);
+        y += ScalePx(36, dpi);
 
-        AddChildCtrl(hwnd, L"STATIC", L"Excluded Apps (.exe):", 0, 20, y + 3, 150, 20, 0);
-        HWND hExcl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 175, y, 405, 24, hwnd, (HMENU)IDC_EDT_EXCLUDED, GetModuleHandleW(NULL), NULL);
+        AddChildCtrl(hwnd, L"STATIC", L"Excluded Apps (.exe):", SS_NOPREFIX, xL, y + ScalePx(4, dpi), ScalePx(168, dpi), ScalePx(22, dpi), 0);
+        HWND hExcl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, ScalePx(194, dpi), y, ScalePx(504, dpi), ScalePx(25, dpi), hwnd, (HMENU)IDC_EDT_EXCLUDED, GetModuleHandleW(NULL), NULL);
         if (hExcl && g_hFontUi) SendMessageW(hExcl, WM_SETFONT, (WPARAM)g_hFontUi, TRUE);
-        y += 40;
+        y += ScalePx(42, dpi);
 
-        AddChildCtrl(hwnd, L"BUTTON", L"Save & Apply Live",   BS_DEFPUSHBUTTON | WS_TABSTOP, 20,  y, 155, 32, IDC_BTN_SAVE);
-        AddChildCtrl(hwnd, L"BUTTON", L"Gather Stranded",     BS_PUSHBUTTON | WS_TABSTOP,    185, y, 130, 32, IDC_BTN_GATHER);
-        AddChildCtrl(hwnd, L"BUTTON", L"Fix NVIDIA Taskbar",  BS_PUSHBUTTON | WS_TABSTOP,    325, y, 145, 32, IDC_BTN_FIXNV);
-        AddChildCtrl(hwnd, L"BUTTON", L"Close",               BS_PUSHBUTTON | WS_TABSTOP,    480, y, 100, 32, IDC_BTN_CLOSE);
+        int btnH = ScalePx(34, dpi);
+        AddChildCtrl(hwnd, L"BUTTON", L"Save && Apply Live",  BS_DEFPUSHBUTTON | WS_TABSTOP, xL,                y, ScalePx(174, dpi), btnH, IDC_BTN_SAVE);
+        AddChildCtrl(hwnd, L"BUTTON", L"Gather Stranded",     BS_PUSHBUTTON | WS_TABSTOP,    ScalePx(208, dpi), y, ScalePx(154, dpi), btnH, IDC_BTN_GATHER);
+        AddChildCtrl(hwnd, L"BUTTON", L"Fix NVIDIA Taskbar",  BS_PUSHBUTTON | WS_TABSTOP,    ScalePx(374, dpi), y, ScalePx(174, dpi), btnH, IDC_BTN_FIXNV);
+        AddChildCtrl(hwnd, L"BUTTON", L"Close",               BS_PUSHBUTTON | WS_TABSTOP,    ScalePx(560, dpi), y, ScalePx(138, dpi), btnH, IDC_BTN_CLOSE);
         return 0;
     }
     if (uMsg == WM_CTLCOLORSTATIC || uMsg == WM_CTLCOLORBTN) {
@@ -1155,11 +1206,12 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
     if (uMsg == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
+        UINT dpi = GetUiDpiForHwnd(hwnd);
         RECT cli;
         GetClientRect(hwnd, &cli);
         FillRect(hdc, &cli, GetSysColorBrush(COLOR_WINDOW));
-        RECT banner = { 0, 0, cli.right, 136 };
-        DrawMonitorMapBanner(hdc, banner);
+        RECT banner = { 0, 0, cli.right, ScalePx(146, dpi) };
+        DrawMonitorMapBanner(hdc, banner, dpi);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -1193,7 +1245,8 @@ static void OpenSettingsWindow() {
         wc.lpszClassName = L"SurroundSplitSettingsWnd";
         RegisterClassExW(&wc);
 
-        RECT wr = { 0, 0, 600, 545 };
+        UINT dpi = GetUiDpiForHwnd(NULL);
+        RECT wr = { 0, 0, ScalePx(720, dpi), ScalePx(582, dpi) };
         DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         AdjustWindowRect(&wr, style, FALSE);
         int winW = wr.right - wr.left;
@@ -1219,7 +1272,7 @@ static void OpenSettingsWindow() {
 
         g_hSettingsWnd = CreateWindowExW(
             0, L"SurroundSplitSettingsWnd",
-            L"SurroundSplit v2.0 — Settings & Multi-Monitor Dashboard",
+            L"SurroundSplit v2.0.1 \u2014 Settings & Multi-Monitor Dashboard",
             style, startX, startY, winW, winH,
             NULL, NULL, hInst, NULL);
     }

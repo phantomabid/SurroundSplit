@@ -213,10 +213,10 @@ function Build-SurroundSplitBinaries {
     Copy-Item -Path $hostSrc -Destination (Join-Path $OutDir "SurroundSplitHost.cpp") -Force
 
     Write-Host "[*] Compiling 64-bit & 32-bit SurroundSplit v2.0 native binaries with MSVC ($($msvc.VsPath))..." -ForegroundColor Cyan
-    & cmd.exe /c "`"$($msvc.Vc64)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit64.dll && cl.exe /nologo /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost64.exe /link /SUBSYSTEM:WINDOWS"
-    & cmd.exe /c "`"$($msvc.Vc32)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit32.dll && cl.exe /nologo /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost32.exe /link /SUBSYSTEM:WINDOWS"
+    & cmd.exe /c "`"$($msvc.Vc64)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit64.dll && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost64.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED"
+    & cmd.exe /c "`"$($msvc.Vc32)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit32.dll && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost32.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED"
 
-    Remove-Item (Join-Path $OutDir "*.obj"), (Join-Path $OutDir "*.exp"), (Join-Path $OutDir "*.lib"), (Join-Path $OutDir "SurroundSplit*.cpp") -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $OutDir "*.obj"), (Join-Path $OutDir "*.exp"), (Join-Path $OutDir "*.lib"), (Join-Path $OutDir "*.manifest"), (Join-Path $OutDir "SurroundSplit*.cpp") -Force -ErrorAction SilentlyContinue
 
     foreach ($b in $BinNames) {
         if (-not (Test-Path (Join-Path $OutDir $b))) {
@@ -325,6 +325,7 @@ function Install-SurroundSplit {
     }
 
     Copy-Item -Path $PSCommandPath -Destination (Join-Path $InstallDir "SurroundSplit.ps1") -Force -ErrorAction SilentlyContinue
+    if (Test-Path (Join-Path $ScriptRoot "Install.bat")) { Copy-Item -Path (Join-Path $ScriptRoot "Install.bat") -Destination (Join-Path $InstallDir "Install.bat") -Force -ErrorAction SilentlyContinue }
     $cfgDest = Join-Path $InstallDir "config.ini"
     $cfgDefault = Join-Path $ScriptRoot "config.default.ini"
     if (-not (Test-Path $cfgDest)) {
