@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    SurroundSplit v2.3.0 — Spanned Taskbar + Zero-Spill Per-Monitor Maximize, Fullscreen, Native Windows 11 Snap Integration, Tiling & Settings Dashboard for NVIDIA Surround on Windows 10/11.
+    SurroundSplit v2.4.0 - Spanned Taskbar + Zero-Spill Per-Monitor Maximize, Fullscreen, Native Windows 11 Snap Integration, Tiling & Settings Dashboard for NVIDIA Surround on Windows 10/11.
 
 .DESCRIPTION
     All-in-one installer, compiler, NVIDIA nvsmartmax patcher, GUI/CLI configurator, and uninstaller.
@@ -212,7 +212,7 @@ function Build-SurroundSplitBinaries {
     Copy-Item -Path $dllSrc -Destination (Join-Path $OutDir "SurroundSplitDll.cpp") -Force
     Copy-Item -Path $hostSrc -Destination (Join-Path $OutDir "SurroundSplitHost.cpp") -Force
 
-    Write-Host "[*] Compiling 64-bit & 32-bit SurroundSplit v2.3.0 native binaries with MSVC ($($msvc.VsPath))..." -ForegroundColor Cyan
+    Write-Host "[*] Compiling 64-bit & 32-bit SurroundSplit v2.4.0 native binaries with MSVC ($($msvc.VsPath))..." -ForegroundColor Cyan
     & cmd.exe /c "`"$($msvc.Vc64)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit64.dll && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost64.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED"
     & cmd.exe /c "`"$($msvc.Vc32)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit32.dll && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost32.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED"
 
@@ -226,25 +226,68 @@ function Build-SurroundSplitBinaries {
     Write-Host "[OK] Built all 4 x64/x86 native binaries in '$OutDir'." -ForegroundColor Green
 }
 
+function Repair-IniBomAndDuplicateSections {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return }
+    $rawBytes = [System.IO.File]::ReadAllBytes($Path)
+    $hasUtf8Bom = ($rawBytes.Length -ge 3 -and $rawBytes[0] -eq 0xEF -and $rawBytes[1] -eq 0xBB -and $rawBytes[2] -eq 0xBF)
+    $text = [System.IO.File]::ReadAllText($Path)
+    if ($text.Length -gt 0 -and [int]$text[0] -eq 0xFEFF) { $text = $text.Substring(1) }
+    $rawLines = @($text -split "\r?\n")
+    $seenSection = $false
+    $kvLast = @{}
+    $clean = New-Object System.Collections.Generic.List[string]
+    foreach ($ln in $rawLines) {
+        $trim = $ln.Trim()
+        if ($trim -ieq "[General]") {
+            if ($seenSection) { continue }
+            $seenSection = $true
+            $clean.Add("[General]")
+            continue
+        }
+        if ($ln -match "^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$") {
+            $k = $Matches[1]
+            $v = $Matches[2].Trim()
+            if ($kvLast.ContainsKey($k)) {
+                $clean[$kvLast[$k]] = "$k=$v"
+            } else {
+                $kvLast[$k] = $clean.Count
+                $clean.Add("$k=$v")
+            }
+        } else {
+            $clean.Add($ln)
+        }
+    }
+    while ($clean.Count -gt 0 -and $clean[$clean.Count - 1] -eq "") { $clean.RemoveAt($clean.Count - 1) }
+    if ($hasUtf8Bom -or ($clean.Count -ne $rawLines.Count)) {
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllLines($Path, $clean.ToArray(), $utf8NoBom)
+    }
+}
+
 function Get-IniValue {
     param([string]$Path, [string]$Key, [string]$Default)
     if (-not (Test-Path $Path)) { return $Default }
-    $lines = @(Get-Content -Path $Path); if ($lines.Count -gt 0 -and $lines[0].Length -gt 0 -and [int]$lines[0][0] -eq 0xFEFF) { $lines[0] = $lines[0].Substring(1) }; foreach ($line in $lines) {
+    Repair-IniBomAndDuplicateSections -Path $Path
+    $val = $Default
+    foreach ($line in ([System.IO.File]::ReadAllLines($Path))) {
         if ($line -match "^\s*$Key\s*=\s*(.*)$") {
-            return $Matches[1].Trim()
+            $val = $Matches[1].Trim()
         }
     }
-    return $Default
+    return $val
 }
 
 function Set-IniValue {
     param([string]$Path, [string]$Key, [string]$Value, [string]$Section = "General")
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     if (-not (Test-Path $Path)) {
-        [System.IO.File]::WriteAllText($Path, "[$Section]`r`n$Key=$Value`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        [System.IO.File]::WriteAllText($Path, "[$Section]`r`n$Key=$Value`r`n", $utf8NoBom)
         return
     }
-    $lines = @(Get-Content -Path $Path)
-    if ($lines.Count -gt 0 -and $lines[0].Length -gt 0 -and [int]$lines[0][0] -eq 0xFEFF) { $lines[0] = $lines[0].Substring(1) }; $updated = $false
+    Repair-IniBomAndDuplicateSections -Path $Path
+    $lines = [System.Collections.Generic.List[string]]::new([System.IO.File]::ReadAllLines($Path))
+    $updated = $false
     for ($i = 0; $i -lt $lines.Count; $i++) {
         if ($lines[$i] -match "^\s*$Key\s*=") {
             $lines[$i] = "$Key=$Value"
@@ -252,8 +295,8 @@ function Set-IniValue {
             break
         }
     }
-    if (-not $updated) { $lines += "$Key=$Value" }
-    [System.IO.File]::WriteAllLines($Path, $lines, (New-Object System.Text.UTF8Encoding($false)))
+    if (-not $updated) { $lines.Add("$Key=$Value") }
+    [System.IO.File]::WriteAllLines($Path, $lines.ToArray(), $utf8NoBom)
 }
 
 function Clear-UnusedStampedDlls {
@@ -300,7 +343,7 @@ function Install-SurroundSplit {
     $hasPrebuilt = (-not $ForceRebuild) -and (($BinNames | Where-Object { Test-Path (Join-Path $prebuiltDir $_) }).Count -eq 4)
 
     if ($hasPrebuilt) {
-        Write-Host "[*] Installing pre-compiled SurroundSplit v2.3.0 binaries from '$prebuiltDir'..." -ForegroundColor Cyan
+        Write-Host "[*] Installing pre-compiled SurroundSplit v2.4.0 binaries from '$prebuiltDir'..." -ForegroundColor Cyan
         foreach ($b in $BinNames) {
             Copy-Item -Path (Join-Path $prebuiltDir $b) -Destination (Join-Path $InstallDir $b) -Force
         }
@@ -325,7 +368,10 @@ function Install-SurroundSplit {
     }
 
     Copy-Item -Path $PSCommandPath -Destination (Join-Path $InstallDir "SurroundSplit.ps1") -Force -ErrorAction SilentlyContinue
-    foreach ($f in @("Install.bat", "Configure.bat", "Uninstall.bat", "config.default.ini")) { if (Test-Path (Join-Path $ScriptRoot $f)) { Copy-Item -Path (Join-Path $ScriptRoot $f) -Destination (Join-Path $InstallDir $f) -Force -ErrorAction SilentlyContinue } }
+    foreach ($aux in "Install.bat", "Configure.bat", "Uninstall.bat", "config.default.ini") {
+        $auxSrc = Join-Path $ScriptRoot $aux
+        if (Test-Path $auxSrc) { Copy-Item -Path $auxSrc -Destination (Join-Path $InstallDir $aux) -Force -ErrorAction SilentlyContinue }
+    }
     $cfgDest = Join-Path $InstallDir "config.ini"
     $cfgDefault = Join-Path $ScriptRoot "config.default.ini"
     if (-not (Test-Path $cfgDest)) {
@@ -335,10 +381,12 @@ function Install-SurroundSplit {
             Set-IniValue -Path $cfgDest -Key "Enabled" -Value "1"
         }
     } else {
-        # Ensure new v2.0 keys exist with defaults on upgrade while preserving user settings
+        Repair-IniBomAndDuplicateSections -Path $cfgDest
+        # Ensure keys exist with defaults on upgrade
         foreach ($pair in @(
             @{K="BezelGapPx"; V="0"},
             @{K="AutoFixBezelSpawns"; V="1"},
+            @{K="FastTaskbar"; V="1"},
             @{K="SnapHotkeys"; V="1"}
         )) {
             if ((Get-IniValue -Path $cfgDest -Key $pair.K -Default "__MISSING__") -eq "__MISSING__") {
@@ -372,6 +420,22 @@ function Uninstall-SurroundSplit {
     Write-Host "[*] Detaching live hooks & stopping SurroundSplit..." -ForegroundColor Cyan
     Stop-SurroundSplitProcesses
 
+    $bakIni = Join-Path $InstallDir "taskbar_backup.ini"
+    if ((Test-Path $bakIni) -and ((Get-IniValue $bakIni "BackedUp" "0") -eq "1")) {
+        $origHover = [uint32](Get-IniValue $bakIni "OrigMouseHoverTime" "400")
+        if ($origHover -lt 10 -or $origHover -gt 5000) { $origHover = 400 }
+        $hasAnim = (Get-IniValue $bakIni "HasOrigTaskbarAnimations" "1") -eq "1"
+        $origAnim = [int](Get-IniValue $bakIni "OrigTaskbarAnimations" "1")
+        $hasExt = (Get-IniValue $bakIni "HasOrigExtendedUIHoverTime" "0") -eq "1"
+        $origExt = [int](Get-IniValue $bakIni "OrigExtendedUIHoverTime" "400")
+        $advKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+        if ($hasAnim) { Set-ItemProperty -Path $advKey -Name "TaskbarAnimations" -Value $origAnim -Type DWord -ErrorAction SilentlyContinue }
+        else { Remove-ItemProperty -Path $advKey -Name "TaskbarAnimations" -ErrorAction SilentlyContinue }
+        if ($hasExt) { Set-ItemProperty -Path $advKey -Name "ExtendedUIHoverTime" -Value $origExt -Type DWord -ErrorAction SilentlyContinue }
+        else { Remove-ItemProperty -Path $advKey -Name "ExtendedUIHoverTime" -ErrorAction SilentlyContinue }
+        Set-ItemProperty -Path "HKCU:\Control Panel\Mouse" -Name "MouseHoverTime" -Value "$origHover" -ErrorAction SilentlyContinue
+    }
+
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
 
@@ -394,7 +458,7 @@ function Uninstall-SurroundSplit {
 
 function Show-Status {
     Write-Host ""
-    Write-Host "=== SurroundSplit v2.3.0 Status ===" -ForegroundColor Cyan
+    Write-Host "=== SurroundSplit v2.4.0 Status ===" -ForegroundColor Cyan
     $procs = @(Get-Process -Name "SurroundSplitHost64", "SurroundSplitHost32" -ErrorAction SilentlyContinue)
     if ($procs.Count -gt 0) {
         foreach ($p in $procs) {
@@ -411,12 +475,13 @@ function Show-Status {
 
     $cfgPath = Join-Path $InstallDir "config.ini"
     if (Test-Path $cfgPath) {
-        Write-Host ("  Config Summary  : Enabled={0}, Grid={1}, Max={2}, FS={3}, ZeroSpill={4}, SnapKeys={5}, BezelFix={6}" -f `
+        Write-Host ("  Config Summary  : Enabled={0}, Grid={1}, Max={2}, FS={3}, ZeroSpill={4}, FastTaskbar={5}, SnapKeys={6}, BezelFix={7}" -f `
             (Get-IniValue $cfgPath "Enabled" "1"),
             (Get-IniValue $cfgPath "GridColumns" "0"),
             (Get-IniValue $cfgPath "SplitMaximize" "1"),
             (Get-IniValue $cfgPath "SplitFullscreen" "1"),
             (Get-IniValue $cfgPath "ZeroSpillBorders" "1"),
+            (Get-IniValue $cfgPath "FastTaskbar" "1"),
             (Get-IniValue $cfgPath "SnapHotkeys" "1"),
             (Get-IniValue $cfgPath "AutoFixBezelSpawns" "1"))
     }
@@ -427,7 +492,7 @@ function Open-SettingsGui {
     $hostExe = Join-Path $InstallDir "SurroundSplitHost64.exe"
     if (Test-Path $hostExe) {
         Start-Process -FilePath $hostExe -ArgumentList "--settings"
-        Write-Host "[OK] Opened SurroundSplit v2.3.0 Settings Dashboard & Live Monitor Map." -ForegroundColor Green
+        Write-Host "[OK] Opened SurroundSplit v2.4.0 Settings Dashboard & Live Monitor Map." -ForegroundColor Green
         return $true
     }
     return $false
@@ -450,6 +515,7 @@ function Invoke-ConfigureMenu {
         $sfs  = Get-IniValue $cfgPath "SplitFullscreen" "1"
         $zsp  = Get-IniValue $cfgPath "ZeroSpillBorders" "1"
         $bfx  = Get-IniValue $cfgPath "AutoFixBezelSpawns" "1"
+        $ftb  = Get-IniValue $cfgPath "FastTaskbar" "1"
         $smod = Get-IniValue $cfgPath "SpanModifier" "1"
         $mhk  = Get-IniValue $cfgPath "MoveMonitorHotkeys" "1"
         $shk  = Get-IniValue $cfgPath "SnapHotkeys" "1"
@@ -461,15 +527,16 @@ function Invoke-ConfigureMenu {
         $modLabel  = switch ($smod) { "1" { "Shift" } "2" { "Ctrl" } "3" { "Alt" } default { "Disabled" } }
 
         Write-Host ""
-        Write-Host "=== SurroundSplit v2.3.0 Configuration ($cfgPath) ===" -ForegroundColor Cyan
+        Write-Host "=== SurroundSplit v2.4.0 Configuration ($cfgPath) ===" -ForegroundColor Cyan
         Write-Host "  [1] Master Enabled                         : $(if ($en -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [2] Surround Grid Layout                   : $gridLabel"
         Write-Host "  [3] Single-Monitor Maximize (WS_MAXIMIZE)  : $(if ($smax -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [4] Single-Monitor Fullscreen & F11        : $(if ($sfs -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [5] Zero-Spill Seamless Borders            : $(if ($zsp -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [6] Auto-Center Bezel-Split Popups         : $(if ($bfx -eq '1') {'ON'} else {'OFF'})"
-        Write-Host "  [7] Multi-Monitor Span Modifier Key        : $modLabel (+ Shift+F11 / Win+Alt+S)"
-        Write-Host "  [8] Monitor Hop & Power Hotkeys            : $(if ($mhk -eq '1') {'ON'} else {'OFF'})"
+        Write-Host "  [7] Instant Auto-Hide Taskbar (Zero Delay) : $(if ($ftb -eq '1') {'ON'} else {'OFF'})"
+        Write-Host "  [8] Multi-Monitor Span Modifier Key        : $modLabel (+ Shift+F11 / Win+Alt+S)"
+        Write-Host "  [9] Monitor Hop & Power Hotkeys            : $(if ($mhk -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [T] Half & Quarter Tiling Hotkeys          : $(if ($shk -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [I] System Tray Icon                       : $(if ($tray -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [A] Auto-Disable nvsmartmax After Updates  : $(if ($auto -eq '1') {'ON'} else {'OFF'})"
@@ -484,8 +551,9 @@ function Invoke-ConfigureMenu {
             "4" { Set-IniValue $cfgPath "SplitFullscreen" ($(if ($sfs -eq '1') {'0'} else {'1'})) }
             "5" { Set-IniValue $cfgPath "ZeroSpillBorders" ($(if ($zsp -eq '1') {'0'} else {'1'})) }
             "6" { Set-IniValue $cfgPath "AutoFixBezelSpawns" ($(if ($bfx -eq '1') {'0'} else {'1'})) }
-            "7" { Set-IniValue $cfgPath "SpanModifier" ($(switch ($smod) { "1" {"2"} "2" {"3"} "3" {"0"} default {"1"} })) }
-            "8" { Set-IniValue $cfgPath "MoveMonitorHotkeys" ($(if ($mhk -eq '1') {'0'} else {'1'})) }
+            "7" { Set-IniValue $cfgPath "FastTaskbar" ($(if ($ftb -eq '1') {'0'} else {'1'})) }
+            "8" { Set-IniValue $cfgPath "SpanModifier" ($(switch ($smod) { "1" {"2"} "2" {"3"} "3" {"0"} default {"1"} })) }
+            "9" { Set-IniValue $cfgPath "MoveMonitorHotkeys" ($(if ($mhk -eq '1') {'0'} else {'1'})) }
             "T" { Set-IniValue $cfgPath "SnapHotkeys" ($(if ($shk -eq '1') {'0'} else {'1'})) }
             "I" { Set-IniValue $cfgPath "TrayIcon" ($(if ($tray -eq '1') {'0'} else {'1'})) }
             "A" { Set-IniValue $cfgPath "AutoPatchNvSmartMax" ($(if ($auto -eq '1') {'0'} else {'1'})) }
@@ -547,8 +615,8 @@ switch ($Action) {
     "Menu" {
         while ($true) {
             Show-Status
-            Write-Host "=== SurroundSplit v2.3.0 Manager ===" -ForegroundColor Cyan
-            Write-Host "  [1] Install / Update SurroundSplit v2.3.0 (Disable nvsmartmax + Build/Install + Auto-Start)"
+            Write-Host "=== SurroundSplit v2.4.0 Manager ===" -ForegroundColor Cyan
+            Write-Host "  [1] Install / Update SurroundSplit v2.4.0 (Disable nvsmartmax + Build/Install + Auto-Start)"
             Write-Host "  [2] Open Settings Dashboard & Live Monitor Map"
             Write-Host "  [3] Start / Restart SurroundSplit"
             Write-Host "  [4] Stop SurroundSplit"
