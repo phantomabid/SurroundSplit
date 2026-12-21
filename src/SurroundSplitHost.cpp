@@ -260,6 +260,7 @@ static void UpdateTrayIcon() {
 }
 
 static void PopulateSettingsControls();
+static bool IsNvSmartMaxDllPresent();
 
 static void ReloadAndBroadcast() {
     LoadHostConfig();
