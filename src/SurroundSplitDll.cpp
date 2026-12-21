@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <guiddef.h>
 #include <dwmapi.h>
 #include <tlhelp32.h>
 #include <wchar.h>
@@ -48,7 +49,7 @@ static const HMONITOR HMON_VIRTUAL_FULL = (HMONITOR)(ULONG_PTR)0x7FFE5350;
 static const HMONITOR HMON_VIRTUAL_COL1 = (HMONITOR)(ULONG_PTR)0x7FFE5353;
 static const HMONITOR HMON_VIRTUAL_COL2 = (HMONITOR)(ULONG_PTR)0x7FFE5354;
 static const HMONITOR HMON_VIRTUAL_COL3 = (HMONITOR)(ULONG_PTR)0x7FFE5355;
-static const UINT_PTR kSubclassId       = 0x53534D28;
+static const UINT_PTR kSubclassId       = 0x53534D29;
 static const COLORREF kPinnedBorderRgb  = RGB(0, 188, 242);
 
 static LONG MinL(LONG a, LONG b) { return (a < b) ? a : b; }
@@ -92,6 +93,7 @@ typedef UINT_PTR (WINAPI *PFN_SetTimer)(HWND, UINT_PTR, UINT, TIMERPROC);
 typedef BOOL     (WINAPI *PFN_TrackMouseEvent)(LPTRACKMOUSEEVENT);
 typedef VOID     (WINAPI *PFN_SetThreadpoolTimer)(PVOID, PFILETIME, DWORD, DWORD);
 typedef BOOL     (WINAPI *PFN_SetThreadpoolTimerEx)(PVOID, PFILETIME, DWORD, DWORD);
+typedef BOOL     (WINAPI *PFN_SystemParametersInfoW)(UINT, UINT, PVOID, UINT);
 
 typedef LRESULT  (CALLBACK *SUBCLASSPROC_T)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 typedef BOOL     (WINAPI *PFN_SetWindowSubclass)(HWND, SUBCLASSPROC_T, UINT_PTR, DWORD_PTR);
@@ -118,6 +120,7 @@ static PFN_SetTimer               Real_SetTimer               = NULL;
 static PFN_TrackMouseEvent        Real_TrackMouseEvent        = NULL;
 static PFN_SetThreadpoolTimer     Real_SetThreadpoolTimer     = NULL;
 static PFN_SetThreadpoolTimerEx   Real_SetThreadpoolTimerEx   = NULL;
+static PFN_SystemParametersInfoW  Real_SystemParametersInfoW  = NULL;
 
 static PFN_SetWindowSubclass      fnSetWindowSubclass         = NULL;
 static PFN_RemoveWindowSubclass   fnRemoveWindowSubclass      = NULL;
@@ -255,6 +258,14 @@ static bool IsVirtualColHandle(HMONITOR hMon, int& outCol) {
     return false;
 }
 
+static bool IsFramelessFullscreenStyle(LONG style) {
+    return (style & (WS_CAPTION | WS_THICKFRAME)) == 0;
+}
+
+static bool IsDesktopMaximizedStyle(LONG style) {
+    return ((style & WS_MAXIMIZE) != 0) && !IsFramelessFullscreenStyle(style);
+}
+
 static bool HasRecentSpanMaximizeIntent(HWND hwnd) {
     if (IsSpanModifierPressed()) return true;
     if (!hwnd) return false;
@@ -275,7 +286,7 @@ static bool IsWindowSpannedMode(HWND hwnd) {
     if (!root) root = hwnd;
     if (GetPropW(root, L"SSM_InSpanMMI") != NULL) return true;
     if (GetPropW(root, L"SSM_SpanMax") != NULL) return true;
-    if ((GetWindowLongW(root, GWL_STYLE) & WS_MAXIMIZE) && HasRecentSpanMaximizeIntent(root)) return true;
+    if (IsDesktopMaximizedStyle(GetWindowLongW(root, GWL_STYLE)) && HasRecentSpanMaximizeIntent(root)) return true;
     ULONG_PTR fsMode = (ULONG_PTR)GetPropW(root, L"SSM_SpanFS");
     if (fsMode == 2) return true;
     if (fsMode == 1) {
@@ -382,7 +393,7 @@ static int GetColForHwnd(HWND hwnd, const MONITORINFOEXW& full, int cols) {
                 int col = XToColumn(rc.left + w / 2, full, cols);
                 SetPropW(root, L"SSM_Col", (HANDLE)(ULONG_PTR)(col + 1));
                 return col;
-            } else if (w > (colW + 32) && w < (monW - 64) && !(GetWindowLongW(root, GWL_STYLE) & WS_MAXIMIZE)) {
+            } else if (w > (colW + 32) && w < (monW - 64) && !IsDesktopMaximizedStyle(GetWindowLongW(root, GWL_STYLE))) {
                 POINT pt;
                 if (GetCursorPos(&pt) && pt.x >= full.rcMonitor.left && pt.x < full.rcMonitor.right) {
                     int col = XToColumn(pt.x, full, cols);
@@ -835,8 +846,8 @@ static bool IsCursorOnTaskbarOrWakeEdge() {
         mi.cbSize = sizeof(mi);
         BOOL ok = Real_GetMonitorInfoW ? Real_GetMonitorInfoW(hMon, &mi) : GetMonitorInfoW(hMon, &mi);
         if (ok) {
-            if (pt.y >= mi.rcMonitor.bottom - 6 || pt.y <= mi.rcMonitor.top + 6 ||
-                pt.x <= mi.rcMonitor.left + 6   || pt.x >= mi.rcMonitor.right - 6) {
+            if (pt.y >= mi.rcMonitor.bottom - 8 || pt.y <= mi.rcMonitor.top + 8 ||
+                pt.x <= mi.rcMonitor.left + 8   || pt.x >= mi.rcMonitor.right - 8) {
                 return true;
             }
         }
@@ -852,12 +863,29 @@ static bool IsCursorOnTaskbarOrWakeEdge() {
 }
 
 static UINT_PTR WINAPI Hook_ExplorerSetTimer(HWND hWnd, UINT_PTR nIDEvent, UINT uElapse, TIMERPROC lpTimerFunc) {
-    // Timer ID 3 (kTrayUITimerUnhide) controls Shell_TrayWnd / Shell_SecondaryTrayWnd hover unhide delay
-    if (!g_shuttingDown && g_cfg.enabled && g_cfg.fastTaskbar && hWnd != NULL &&
-        nIDEvent == 3 && uElapse > 10 && IsTaskbarOrChildHwnd(hWnd)) {
-        uElapse = 0;
+    if (!g_shuttingDown && g_cfg.enabled && g_cfg.fastTaskbar && hWnd != NULL && IsTaskbarOrChildHwnd(hWnd)) {
+        if (nIDEvent == 3 && uElapse > 1) {
+            // kTrayUITimerUnhide (stock 50 ms) -> 1 ms instant trigger
+            uElapse = 1;
+        } else if (nIDEvent == 2 && uElapse > 25) {
+            // kTrayUITimerHide (stock 500 ms) -> 25 ms crisp hide on pointer leave
+            uElapse = 25;
+        } else if (nIDEvent == 0x1E && uElapse > 10) {
+            // ExtendedUI hover preview timer (stock 400 ms) -> 10 ms
+            uElapse = 10;
+        }
     }
     return Real_SetTimer ? Real_SetTimer(hWnd, nIDEvent, uElapse, lpTimerFunc) : 0;
+}
+
+static BOOL WINAPI Hook_TaskbarSystemParametersInfoW(UINT uiAction, UINT uiParam, PVOID pvParam, UINT fWinIni) {
+    // Scoped strictly to taskbar.dll IAT so legacy TrayUI::SlideWindow skips its 200ms/400ms Sleep+GetTickCount loop
+    if (!g_shuttingDown && g_cfg.enabled && g_cfg.fastTaskbar &&
+        uiAction == 0x1042 /* SPI_GETCLIENTAREAANIMATION */ && pvParam != NULL) {
+        *(BOOL*)pvParam = FALSE;
+        return TRUE;
+    }
+    return Real_SystemParametersInfoW ? Real_SystemParametersInfoW(uiAction, uiParam, pvParam, fWinIni) : FALSE;
 }
 
 static BOOL WINAPI Hook_ExplorerTrackMouseEvent(LPTRACKMOUSEEVENT lpEventTrack) {
@@ -879,10 +907,10 @@ static bool ClampTaskbarHoverDueTime(const FILETIME* pftIn, DWORD msPeriod, FILE
     uli.LowPart  = pftIn->dwLowDateTime;
     uli.HighPart = pftIn->dwHighDateTime;
     LONGLONG due = (LONGLONG)uli.QuadPart;
-    // Negative FILETIME is relative delay in 100-ns ticks. Target 35ms..550ms one-shot hover/expand delays while pointer is at wake edge or over taskbar.
-    if (due <= -350000LL && due >= -5500000LL && IsCursorOnTaskbarOrWakeEdge()) {
+    // Negative FILETIME is relative delay in 100-ns ticks. Clamp 20ms..600ms one-shot hover/posture timers to 1ms while cursor is at wake edge or taskbar.
+    if (due <= -200000LL && due >= -6000000LL && IsCursorOnTaskbarOrWakeEdge()) {
         ULARGE_INTEGER outUli;
-        outUli.QuadPart = (ULONGLONG)(-100000LL); // 10 ms
+        outUli.QuadPart = (ULONGLONG)(-10000LL); // 1.0 ms
         ftOut.dwLowDateTime  = outUli.LowPart;
         ftOut.dwHighDateTime = outUli.HighPart;
         return true;
@@ -909,7 +937,345 @@ static BOOL WINAPI Hook_ExplorerSetThreadpoolTimerEx(PVOID pti, PFILETIME pftDue
     return Real_SetThreadpoolTimerEx(pti, pftDueTime, msPeriod, msWindowLength);
 }
 
-static bool PatchExplorerSingleModuleTimingIAT(HMODULE hMod, bool restore) {
+#ifdef _WIN64
+// --- Windows 11 24H2/25H2/26H2 Taskbar.View.dll Composition KeyFrameAnimation 1ms Clamp ---
+// Windows 11's XAML ShyTaskbar ignores TaskbarAnimations=0 and runs a 366.67ms KeyFrameAnimation
+// via SharedAnimations::TaskbarExpandAnimation & TaskbarCollapseAnimation (IKeyFrameAnimation::put_Duration).
+typedef void** (WINAPI *PFN_SharedAnimGetter)(void* pThis, void** retPair);
+
+struct RawComVtbl_KeyFrameAnim {
+    HRESULT (WINAPI *QueryInterface)(void* self, const GUID* riid, void** ppv);
+    ULONG   (WINAPI *AddRef)(void* self);
+    ULONG   (WINAPI *Release)(void* self);
+    void*   iidsSlot;
+    void*   runtimeClassSlot;
+    void*   trustLevelSlot;
+    void*   getDelayTimeSlot;
+    void*   putDelayTimeSlot;
+    HRESULT (WINAPI *get_Duration)(void* self, LONGLONG* outTicks);
+    HRESULT (WINAPI *put_Duration)(void* self, LONGLONG ticks);
+};
+
+struct RawComObj_KeyFrameAnim {
+    RawComVtbl_KeyFrameAnim* lpVtbl;
+};
+
+// Official WinRT IID_IKeyFrameAnimation {126E7F22-3AE9-4540-9A8A-DEAE8A4A4A84}
+static const GUID kIID_IKeyFrameAnimation = {
+    0x126E7F22, 0x3AE9, 0x4540, { 0x9A, 0x8A, 0xDE, 0xAE, 0x8A, 0x4A, 0x4A, 0x84 }
+};
+
+struct CallSitePatch {
+    BYTE* callInstr;
+    LONG  origDisp;
+    LONG  hookDisp;
+};
+
+static PFN_SharedAnimGetter    Orig_TaskbarExpandAnimation   = NULL;
+static PFN_SharedAnimGetter    Orig_TaskbarCollapseAnimation = NULL;
+static BYTE*                   g_tbRelayPage                 = NULL;
+static CallSitePatch           g_expandCallPatches[4];
+static int                     g_expandCallPatchCount        = 0;
+static CallSitePatch           g_collapseCallPatches[4];
+static int                     g_collapseCallPatchCount      = 0;
+static bool                    g_tbAnimCallsPatched          = false;
+
+static RawComObj_KeyFrameAnim* g_cachedExpandKeyFrame        = NULL;
+static LONGLONG                g_origExpandDuration          = 0;
+static RawComObj_KeyFrameAnim* g_cachedCollapseKeyFrame      = NULL;
+static LONGLONG                g_origCollapseDuration        = 0;
+
+static void ApplyKeyFrameAnimDuration(void* rawAbiObj, bool isExpand, bool wantInstant) {
+    if (!rawAbiObj) return;
+    RawComObj_KeyFrameAnim* unk = (RawComObj_KeyFrameAnim*)rawAbiObj;
+    if (!unk->lpVtbl || !unk->lpVtbl->QueryInterface) return;
+
+    RawComObj_KeyFrameAnim* kf = NULL;
+    if (FAILED(unk->lpVtbl->QueryInterface(unk, &kIID_IKeyFrameAnimation, (void**)&kf)) || !kf) {
+        return;
+    }
+
+    LONGLONG curTicks = 0;
+    if (SUCCEEDED(kf->lpVtbl->get_Duration(kf, &curTicks))) {
+        const LONGLONG kInstantTicks = 10000LL; // 1.0 ms (Windows.UI.Composition minimum allowed Duration)
+        if (isExpand) {
+            if (g_origExpandDuration == 0 && curTicks > kInstantTicks) {
+                g_origExpandDuration = curTicks;
+            }
+            if (!g_cachedExpandKeyFrame) {
+                kf->lpVtbl->AddRef(kf);
+                g_cachedExpandKeyFrame = kf;
+            }
+            LONGLONG target = wantInstant ? kInstantTicks : (g_origExpandDuration > 0 ? g_origExpandDuration : 36666666LL);
+            if (curTicks != target) {
+                kf->lpVtbl->put_Duration(kf, target);
+            }
+        } else {
+            if (g_origCollapseDuration == 0 && curTicks > kInstantTicks) {
+                g_origCollapseDuration = curTicks;
+            }
+            if (!g_cachedCollapseKeyFrame) {
+                kf->lpVtbl->AddRef(kf);
+                g_cachedCollapseKeyFrame = kf;
+            }
+            LONGLONG target = wantInstant ? kInstantTicks : (g_origCollapseDuration > 0 ? g_origCollapseDuration : 14166666LL);
+            if (curTicks != target) {
+                kf->lpVtbl->put_Duration(kf, target);
+            }
+        }
+    }
+    kf->lpVtbl->Release(kf);
+}
+
+static void SyncCachedTaskbarKeyFrameDurations(bool wantInstant, bool releaseRefs) {
+    if (g_cachedExpandKeyFrame) {
+        if (g_origExpandDuration > 0) {
+            g_cachedExpandKeyFrame->lpVtbl->put_Duration(g_cachedExpandKeyFrame, wantInstant ? 10000LL : g_origExpandDuration);
+        }
+        if (releaseRefs) {
+            g_cachedExpandKeyFrame->lpVtbl->Release(g_cachedExpandKeyFrame);
+            g_cachedExpandKeyFrame = NULL;
+        }
+    }
+    if (g_cachedCollapseKeyFrame) {
+        if (g_origCollapseDuration > 0) {
+            g_cachedCollapseKeyFrame->lpVtbl->put_Duration(g_cachedCollapseKeyFrame, wantInstant ? 10000LL : g_origCollapseDuration);
+        }
+        if (releaseRefs) {
+            g_cachedCollapseKeyFrame->lpVtbl->Release(g_cachedCollapseKeyFrame);
+            g_cachedCollapseKeyFrame = NULL;
+        }
+    }
+}
+
+static void** WINAPI Hook_TaskbarExpandAnimation(void* pThis, void** retPair) {
+    if (!Orig_TaskbarExpandAnimation) return retPair;
+    void** ret = Orig_TaskbarExpandAnimation(pThis, retPair);
+    if (ret && ret[0]) {
+        bool wantFast = (!g_shuttingDown && g_cfg.enabled && g_cfg.fastTaskbar);
+        ApplyKeyFrameAnimDuration(ret[0], true, wantFast);
+    }
+    return ret;
+}
+
+static void** WINAPI Hook_TaskbarCollapseAnimation(void* pThis, void** retPair) {
+    if (!Orig_TaskbarCollapseAnimation) return retPair;
+    void** ret = Orig_TaskbarCollapseAnimation(pThis, retPair);
+    if (ret && ret[0]) {
+        bool wantFast = (!g_shuttingDown && g_cfg.enabled && g_cfg.fastTaskbar);
+        ApplyKeyFrameAnimDuration(ret[0], false, wantFast);
+    }
+    return ret;
+}
+
+static BYTE* AllocRelayPageNearModule(BYTE* modBase) {
+    ULONG_PTR center = (ULONG_PTR)modBase;
+    const ULONG_PTR kStep = 0x10000;
+    const ULONG_PTR kMaxDist = 0x6F000000ULL;
+    for (ULONG_PTR delta = kStep; delta < kMaxDist; delta += kStep) {
+        ULONG_PTR candidates[2] = {
+            (center > delta + 0x100000ULL) ? (center - delta) : 0,
+            center + delta
+        };
+        for (int c = 0; c < 2; ++c) {
+            ULONG_PTR addr = candidates[c] & ~(ULONG_PTR)0xFFFF;
+            if (addr == 0) continue;
+            MEMORY_BASIC_INFORMATION mbi;
+            if (VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+                mbi.State == MEM_FREE && mbi.RegionSize >= 0x1000) {
+                BYTE* page = (BYTE*)VirtualAlloc((LPVOID)addr, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                if (page) return page;
+            }
+        }
+    }
+    return NULL;
+}
+
+static bool WindowHasAll4GuidDwords(const BYTE* p, size_t windowLen, const DWORD words[4]) {
+    for (int w = 0; w < 4; ++w) {
+        bool foundWord = false;
+        const BYTE* wb = (const BYTE*)&words[w];
+        for (size_t i = 0; i + 4 <= windowLen; ++i) {
+            if (p[i] == wb[0] && p[i + 1] == wb[1] && p[i + 2] == wb[2] && p[i + 3] == wb[3]) {
+                foundWord = true;
+                break;
+            }
+        }
+        if (!foundWord) return false;
+    }
+    return true;
+}
+
+static BYTE* FindSharedAnimFnAndCallSites(BYTE* textStart, size_t textSize, const DWORD guidWords[4], CallSitePatch outPatches[4], int& outCount) {
+    outCount = 0;
+    if (textSize < 128) return NULL;
+
+    BYTE* guidAnchor = NULL;
+    for (size_t i = 0; i + 44 <= textSize; ++i) {
+        if (WindowHasAll4GuidDwords(textStart + i, 44, guidWords)) {
+            guidAnchor = textStart + i;
+            break;
+        }
+    }
+    if (!guidAnchor) return NULL;
+
+    // Walk backward up to 96 bytes for candidate function entry points (preceded by int3 0xCC or ret 0xC3)
+    // and verify that at least one direct E8 <disp32> call in .text targets that exact entry address.
+    size_t anchorOff = (size_t)(guidAnchor - textStart);
+    size_t minOff = (anchorOff > 96) ? (anchorOff - 96) : 0;
+
+    for (size_t candOff = anchorOff; candOff > minOff; --candOff) {
+        BYTE prev = textStart[candOff - 1];
+        if (prev != 0xCC && prev != 0xC3) continue;
+        BYTE* candFn = textStart + candOff;
+
+        int hits = 0;
+        for (size_t p = 0; p + 5 <= textSize; ++p) {
+            if (textStart[p] == 0xE8) {
+                LONG disp = *(const LONG*)(textStart + p + 1);
+                BYTE* dest = (textStart + p) + 5 + (INT_PTR)disp;
+                if (dest == candFn) {
+                    if (hits < 4) {
+                        outPatches[hits].callInstr = textStart + p;
+                        outPatches[hits].origDisp  = disp;
+                        outPatches[hits].hookDisp  = 0;
+                    }
+                    ++hits;
+                }
+            }
+        }
+        if (hits > 0 && hits <= 4) {
+            outCount = hits;
+            return candFn;
+        }
+    }
+    return NULL;
+}
+
+static bool PatchOrRestoreTaskbarViewAnimations(HMODULE hView, bool restore) {
+    if (!hView) return false;
+    if (restore) {
+        if (g_tbAnimCallsPatched) {
+            for (int i = 0; i < g_expandCallPatchCount; ++i) {
+                DWORD oldProt = 0;
+                if (VirtualProtect(g_expandCallPatches[i].callInstr + 1, sizeof(LONG), PAGE_EXECUTE_READWRITE, &oldProt)) {
+                    InterlockedExchange((volatile LONG*)(g_expandCallPatches[i].callInstr + 1), g_expandCallPatches[i].origDisp);
+                    VirtualProtect(g_expandCallPatches[i].callInstr + 1, sizeof(LONG), oldProt, &oldProt);
+                    FlushInstructionCache(GetCurrentProcess(), g_expandCallPatches[i].callInstr, 5);
+                }
+            }
+            for (int i = 0; i < g_collapseCallPatchCount; ++i) {
+                DWORD oldProt = 0;
+                if (VirtualProtect(g_collapseCallPatches[i].callInstr + 1, sizeof(LONG), PAGE_EXECUTE_READWRITE, &oldProt)) {
+                    InterlockedExchange((volatile LONG*)(g_collapseCallPatches[i].callInstr + 1), g_collapseCallPatches[i].origDisp);
+                    VirtualProtect(g_collapseCallPatches[i].callInstr + 1, sizeof(LONG), oldProt, &oldProt);
+                    FlushInstructionCache(GetCurrentProcess(), g_collapseCallPatches[i].callInstr, 5);
+                }
+            }
+            g_tbAnimCallsPatched = false;
+        }
+        SyncCachedTaskbarKeyFrameDurations(false, !g_cfg.enabled || g_shuttingDown != 0);
+        return true;
+    }
+
+    if (g_tbAnimCallsPatched) {
+        SyncCachedTaskbarKeyFrameDurations(true, false);
+        return true;
+    }
+
+    BYTE* baseAddr = (BYTE*)hView;
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)baseAddr;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(baseAddr + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+    BYTE* textStart = NULL;
+    size_t textSize = 0;
+    IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD s = 0; s < nt->FileHeader.NumberOfSections; ++s) {
+        if ((sec[s].Characteristics & IMAGE_SCN_CNT_CODE) && sec[s].Misc.VirtualSize > textSize) {
+            textStart = baseAddr + sec[s].VirtualAddress;
+            textSize  = sec[s].Misc.VirtualSize;
+        }
+    }
+    if (!textStart || textSize < 1024) return false;
+
+    static const DWORD kExpandGuid[4]   = { 0xE23DD66Bu, 0x447ED21Cu, 0x9E363A85u, 0xE7021DA2u };
+    static const DWORD kCollapseGuid[4] = { 0xB7A6330Eu, 0x4362560Au, 0x67DEF798u, 0x1D078C6Fu };
+
+    if (!Orig_TaskbarExpandAnimation && !Orig_TaskbarCollapseAnimation) {
+        BYTE* fnExp = FindSharedAnimFnAndCallSites(textStart, textSize, kExpandGuid, g_expandCallPatches, g_expandCallPatchCount);
+        BYTE* fnCol = FindSharedAnimFnAndCallSites(textStart, textSize, kCollapseGuid, g_collapseCallPatches, g_collapseCallPatchCount);
+        if (!fnExp && !fnCol) return false;
+
+        if (!g_tbRelayPage) {
+            g_tbRelayPage = AllocRelayPageNearModule(baseAddr);
+            if (!g_tbRelayPage) return false;
+
+            // Relay 0 at +0: FF 25 00 00 00 00 <Hook_TaskbarExpandAnimation>
+            g_tbRelayPage[0] = 0xFF; g_tbRelayPage[1] = 0x25;
+            *(DWORD*)(g_tbRelayPage + 2) = 0;
+            *(ULONG_PTR*)(g_tbRelayPage + 6) = (ULONG_PTR)&Hook_TaskbarExpandAnimation;
+
+            // Relay 1 at +16: FF 25 00 00 00 00 <Hook_TaskbarCollapseAnimation>
+            g_tbRelayPage[16] = 0xFF; g_tbRelayPage[17] = 0x25;
+            *(DWORD*)(g_tbRelayPage + 18) = 0;
+            *(ULONG_PTR*)(g_tbRelayPage + 22) = (ULONG_PTR)&Hook_TaskbarCollapseAnimation;
+
+            DWORD oldProt = 0;
+            VirtualProtect(g_tbRelayPage, 0x1000, PAGE_EXECUTE_READ, &oldProt);
+            FlushInstructionCache(GetCurrentProcess(), g_tbRelayPage, 32);
+        }
+
+        Orig_TaskbarExpandAnimation   = (PFN_SharedAnimGetter)fnExp;
+        Orig_TaskbarCollapseAnimation = (PFN_SharedAnimGetter)fnCol;
+    }
+
+    BYTE* relayExp = g_tbRelayPage;
+    BYTE* relayCol = g_tbRelayPage + 16;
+    bool patchedAny = false;
+
+    if (Orig_TaskbarExpandAnimation && relayExp) {
+        for (int i = 0; i < g_expandCallPatchCount; ++i) {
+            INT_PTR rel = (INT_PTR)relayExp - (INT_PTR)(g_expandCallPatches[i].callInstr + 5);
+            if (rel >= (INT_PTR)0xFFFFFFFF80000000LL && rel <= (INT_PTR)0x7FFFFFFFLL) {
+                g_expandCallPatches[i].hookDisp = (LONG)rel;
+                DWORD oldProt = 0;
+                if (VirtualProtect(g_expandCallPatches[i].callInstr + 1, sizeof(LONG), PAGE_EXECUTE_READWRITE, &oldProt)) {
+                    InterlockedExchange((volatile LONG*)(g_expandCallPatches[i].callInstr + 1), g_expandCallPatches[i].hookDisp);
+                    VirtualProtect(g_expandCallPatches[i].callInstr + 1, sizeof(LONG), oldProt, &oldProt);
+                    FlushInstructionCache(GetCurrentProcess(), g_expandCallPatches[i].callInstr, 5);
+                    patchedAny = true;
+                }
+            }
+        }
+    }
+
+    if (Orig_TaskbarCollapseAnimation && relayCol) {
+        for (int i = 0; i < g_collapseCallPatchCount; ++i) {
+            INT_PTR rel = (INT_PTR)relayCol - (INT_PTR)(g_collapseCallPatches[i].callInstr + 5);
+            if (rel >= (INT_PTR)0xFFFFFFFF80000000LL && rel <= (INT_PTR)0x7FFFFFFFLL) {
+                g_collapseCallPatches[i].hookDisp = (LONG)rel;
+                DWORD oldProt = 0;
+                if (VirtualProtect(g_collapseCallPatches[i].callInstr + 1, sizeof(LONG), PAGE_EXECUTE_READWRITE, &oldProt)) {
+                    InterlockedExchange((volatile LONG*)(g_collapseCallPatches[i].callInstr + 1), g_collapseCallPatches[i].hookDisp);
+                    VirtualProtect(g_collapseCallPatches[i].callInstr + 1, sizeof(LONG), oldProt, &oldProt);
+                    FlushInstructionCache(GetCurrentProcess(), g_collapseCallPatches[i].callInstr, 5);
+                    patchedAny = true;
+                }
+            }
+        }
+    }
+
+    if (patchedAny) {
+        g_tbAnimCallsPatched = true;
+        SyncCachedTaskbarKeyFrameDurations(true, false);
+    }
+    return patchedAny;
+}
+#endif
+
+static bool PatchExplorerSingleModuleTimingIAT(HMODULE hMod, bool restore, bool includeSpiAnim) {
     if (!hMod || hMod == g_hSelf) return false;
     HMODULE tmp = NULL;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)hMod, &tmp) || tmp != hMod) {
@@ -923,12 +1289,15 @@ static bool PatchExplorerSingleModuleTimingIAT(HMODULE hMod, bool restore) {
     IMAGE_DATA_DIRECTORY impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (impDir.VirtualAddress == 0 || impDir.Size == 0) return false;
 
-    HookPair pairs[] = {
-        { (FARPROC)Real_SetTimer,             (FARPROC)Hook_ExplorerSetTimer             },
-        { (FARPROC)Real_TrackMouseEvent,      (FARPROC)Hook_ExplorerTrackMouseEvent      },
-        { (FARPROC)Real_SetThreadpoolTimer,   (FARPROC)Hook_ExplorerSetThreadpoolTimer   },
-        { (FARPROC)Real_SetThreadpoolTimerEx, (FARPROC)Hook_ExplorerSetThreadpoolTimerEx }
-    };
+    HookPair pairs[5];
+    size_t pairCount = 0;
+    pairs[pairCount++] = { (FARPROC)Real_SetTimer,             (FARPROC)Hook_ExplorerSetTimer             };
+    pairs[pairCount++] = { (FARPROC)Real_TrackMouseEvent,      (FARPROC)Hook_ExplorerTrackMouseEvent      };
+    pairs[pairCount++] = { (FARPROC)Real_SetThreadpoolTimer,   (FARPROC)Hook_ExplorerSetThreadpoolTimer   };
+    pairs[pairCount++] = { (FARPROC)Real_SetThreadpoolTimerEx, (FARPROC)Hook_ExplorerSetThreadpoolTimerEx };
+    if (includeSpiAnim || restore) {
+        pairs[pairCount++] = { (FARPROC)Real_SystemParametersInfoW, (FARPROC)Hook_TaskbarSystemParametersInfoW };
+    }
 
     bool anyHit = false;
     IMAGE_IMPORT_DESCRIPTOR* desc = (IMAGE_IMPORT_DESCRIPTOR*)(baseAddr + impDir.VirtualAddress);
@@ -937,7 +1306,7 @@ static bool PatchExplorerSingleModuleTimingIAT(HMODULE hMod, bool restore) {
         IMAGE_THUNK_DATA* thunk = (IMAGE_THUNK_DATA*)(baseAddr + desc->FirstThunk);
         for (; thunk->u1.Function != 0; ++thunk) {
             FARPROC cur = (FARPROC)thunk->u1.Function;
-            for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+            for (size_t i = 0; i < pairCount; ++i) {
                 FARPROC match = restore ? pairs[i].detour : pairs[i].target;
                 FARPROC repl  = restore ? pairs[i].target : pairs[i].detour;
                 if (match && repl && cur == match) {
@@ -965,12 +1334,22 @@ static void PatchOrRestoreExplorerTaskbarIAT(bool restore) {
     HMODULE hExplorerExe = GetModuleHandleW(NULL);
     HMODULE hView = GetModuleHandleW(L"Taskbar.View.dll");
     if (!hView) hView = GetModuleHandleW(L"ExplorerExtensions.dll");
+    HMODULE hCoreMsg = GetModuleHandleW(L"CoreMessaging.dll");
+    HMODULE hWinUiXaml = GetModuleHandleW(L"Windows.UI.Xaml.dll");
 
-    if (hTaskbar) PatchExplorerSingleModuleTimingIAT(hTaskbar, restore);
-    else if (hExplorerExe) PatchExplorerSingleModuleTimingIAT(hExplorerExe, restore);
+    if (hTaskbar) PatchExplorerSingleModuleTimingIAT(hTaskbar, restore, true);
+    else if (hExplorerExe) PatchExplorerSingleModuleTimingIAT(hExplorerExe, restore, true);
+
+    if (hCoreMsg)   PatchExplorerSingleModuleTimingIAT(hCoreMsg, restore, false);
+    if (hWinUiXaml) PatchExplorerSingleModuleTimingIAT(hWinUiXaml, restore, false);
 
     if (hView) {
-        if (PatchExplorerSingleModuleTimingIAT(hView, restore) && !restore) {
+        bool viewOk = PatchExplorerSingleModuleTimingIAT(hView, restore, false);
+#ifdef _WIN64
+        bool animOk = PatchOrRestoreTaskbarViewAnimations(hView, restore);
+        viewOk = viewOk && animOk;
+#endif
+        if (viewOk && !restore) {
             InterlockedExchange(&g_expTaskbarViewDone, 1);
         }
     }
@@ -1041,8 +1420,9 @@ static BOOL CALLBACK InitProcessOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         fnGetDpiForWindow        = (PFN_GetDpiForWindow)GetProcAddress(hUser32, "GetDpiForWindow");
         fnGetSystemMetricsForDpi = (PFN_GetSystemMetricsForDpi)GetProcAddress(hUser32, "GetSystemMetricsForDpi");
         fnIsWindowArranged       = (PFN_IsWindowArranged)GetProcAddress(hUser32, "IsWindowArranged");
-        Real_SetTimer            = (PFN_SetTimer)GetProcAddress(hUser32, "SetTimer");
-        Real_TrackMouseEvent     = (PFN_TrackMouseEvent)GetProcAddress(hUser32, "TrackMouseEvent");
+        Real_SetTimer              = (PFN_SetTimer)GetProcAddress(hUser32, "SetTimer");
+        Real_TrackMouseEvent       = (PFN_TrackMouseEvent)GetProcAddress(hUser32, "TrackMouseEvent");
+        Real_SystemParametersInfoW = (PFN_SystemParametersInfoW)GetProcAddress(hUser32, "SystemParametersInfoW");
     }
     if (hShcore) {
         Real_GetDpiForMonitor = (PFN_GetDpiForMonitor)GetProcAddress(hShcore, "GetDpiForMonitor");
@@ -1172,32 +1552,9 @@ static void GetWindowFramePadding(HWND hwnd, int& fx, int& fy) {
     fy = cySize + cxPad;
 }
 
-static void AdjustWorkRectForAutoHideTaskbar(const MONITORINFOEXW& full, RECT& work) {
-    if (EqualRect(&full.rcWork, &full.rcMonitor)) {
-        HWND hTray = FindWindowW(L"Shell_TrayWnd", NULL);
-        HMONITOR hTrayMon = (hTray && Real_MonitorFromWindow) ? Real_MonitorFromWindow(hTray, MONITOR_DEFAULTTONULL) : NULL;
-        if (hTrayMon != NULL && Real_GetMonitorInfoW) {
-            MONITORINFOEXW tmi;
-            ZeroMemory(&tmi, sizeof(tmi));
-            tmi.cbSize = sizeof(tmi);
-            if (Real_GetMonitorInfoW(hTrayMon, &tmi) && EqualRect(&tmi.rcMonitor, &full.rcMonitor)) {
-                RECT tr;
-                if (GetWindowRect(hTray, &tr)) {
-                    int wakePx = g_cfg.fastTaskbar ? 2 : 1;
-                    if (tr.top >= full.rcMonitor.bottom - 64) work.bottom -= wakePx;
-                    else if (tr.bottom <= full.rcMonitor.top + 64) work.top += wakePx;
-                    else if (tr.right <= full.rcMonitor.left + 64 && work.left == full.rcMonitor.left) work.left += wakePx;
-                    else if (tr.left >= full.rcMonitor.right - 64 && work.right == full.rcMonitor.right) work.right -= wakePx;
-                }
-            }
-        }
-    }
-}
-
 static void ComputeSplitMaxBounds(const MONITORINFOEXW& full, int cols, int col, int fx, int fy, int& outX, int& outY, int& outW, int& outH) {
     MONITORINFOEXW split;
     SplitSurroundInfo(full, cols, col, split);
-    AdjustWorkRectForAutoHideTaskbar(full, split.rcWork);
 
     int workW = split.rcWork.right - split.rcWork.left;
     int workH = split.rcWork.bottom - split.rcWork.top;
@@ -1214,7 +1571,6 @@ static void ComputeSplitMaxBounds(const MONITORINFOEXW& full, int cols, int col,
 
 static void ComputeFullSpanMaxBounds(const MONITORINFOEXW& full, int fx, int fy, int& outX, int& outY, int& outW, int& outH) {
     RECT work = full.rcWork;
-    AdjustWorkRectForAutoHideTaskbar(full, work);
     int workW = work.right - work.left;
     int workH = work.bottom - work.top;
     outY = work.top - fy;
@@ -1370,7 +1726,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         RemovePropW(hwnd, L"SSM_MoveTick");
         RemovePropW(hwnd, L"SSM_MoveCol");
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
-        RemovePropW(hwnd, L"SSM_Sub9");
+        RemovePropW(hwnd, L"SSM_Sub10");
         UnregisterSubclassedHwnd(hwnd);
         return 0;
     }
@@ -1385,7 +1741,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
     if (uMsg == WM_NCDESTROY) {
         LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
-        RemovePropW(hwnd, L"SSM_Sub9");
+        RemovePropW(hwnd, L"SSM_Sub10");
         UnregisterSubclassedHwnd(hwnd);
         return lr;
     }
@@ -1423,7 +1779,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         bool wasMoved = (GetPropW(hwnd, L"SSM_WasMoved") != NULL);
         RemovePropW(hwnd, L"SSM_WasMoved");
         LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
-        if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZE)) {
+        if (!IsDesktopMaximizedStyle(GetWindowLongW(hwnd, GWL_STYLE))) {
             RemovePropW(hwnd, L"SSM_SpanMax");
             RemovePropW(hwnd, L"SSM_SpanMaxTick");
         }
@@ -1444,7 +1800,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             }
             LONG curStyle = GetWindowLongW(hwnd, GWL_STYLE);
             // Pre-arm SSM_SpanMax when Shift+Maximizing a floating window via titlebar button or SC_MAXIMIZE
-            if (!(curStyle & WS_MAXIMIZE) && HasRecentSpanMaximizeIntent(hwnd) &&
+            if (!IsDesktopMaximizedStyle(curStyle) && HasRecentSpanMaximizeIntent(hwnd) &&
                 ((uMsg == WM_SYSCOMMAND && (wParam & 0xFFF0) == SC_MAXIMIZE) ||
                  ((uMsg == WM_NCLBUTTONDOWN || uMsg == WM_NCLBUTTONUP) && wParam == HTMAXBUTTON))) {
                 SetPropW(hwnd, L"SSM_SpanMax", (HANDLE)1);
@@ -1453,7 +1809,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             bool isMaxBtnClick = ((uMsg == WM_NCLBUTTONDOWN || uMsg == WM_NCLBUTTONUP) && wParam == HTMAXBUTTON);
             bool isSysRestore  = (uMsg == WM_SYSCOMMAND && ((wParam & 0xFFF0) == SC_RESTORE || (wParam & 0xFFF0) == SC_MAXIMIZE));
             if ((isMaxBtnClick || isSysRestore) && IsSpanModifierPressed() &&
-                (curStyle & WS_MAXIMIZE) && !GetPropW(hwnd, L"SSM_SpanMax") &&
+                IsDesktopMaximizedStyle(curStyle) && !GetPropW(hwnd, L"SSM_SpanMax") &&
                 IsEligibleTopLevelWindow(hwnd)) {
                 HMONITOR hMon = Real_MonitorFromWindow ? Real_MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
                 MONITORINFOEXW full;
@@ -1477,8 +1833,8 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
     }
 
     if (uMsg == WM_NCCALCSIZE && wParam == TRUE && lParam != 0) {
-        if (!g_shuttingDown && g_cfg.enabled && !g_userExcluded && g_cfg.zeroSpillBorders &&
-            IsEligibleTopLevelWindow(hwnd) && (GetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZE)) {
+        if (!g_shuttingDown && g_cfg.enabled && !g_userExcluded && IsEligibleTopLevelWindow(hwnd)) {
+            LONG ncStyle = GetWindowLongW(hwnd, GWL_STYLE);
             HMONITOR hMon = Real_MonitorFromWindow ? Real_MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
             MONITORINFOEXW full;
             ZeroMemory(&full, sizeof(full));
@@ -1486,30 +1842,49 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             if (hMon && Real_GetMonitorInfoW && Real_GetMonitorInfoW(hMon, &full)) {
                 int cols = GetSurroundColumns(full);
                 if (cols > 1) {
-                    int fx = 0, fy = 0;
-                    GetWindowFramePadding(hwnd, fx, fy);
-                    if (fx > 0) {
-                        NCCALCSIZE_PARAMS* nccsp = (NCCALCSIZE_PARAMS*)lParam;
-                        LONG origL = nccsp->rgrc[0].left;
-                        LONG origR = nccsp->rgrc[0].right;
-                        LONG rectW = origR - origL;
-                        int fullWorkW = full.rcWork.right - full.rcWork.left;
-                        bool isSpan = (GetPropW(hwnd, L"SSM_SpanMax") != NULL) || !g_cfg.splitMaximize;
-                        bool needsZeroSpillTrim = isSpan
-                            ? (rectW >= fullWorkW - 8 && rectW <= fullWorkW + 4)
-                            : (rectW <= (fullWorkW / cols + 4));
-
-                        if (needsZeroSpillTrim) {
-                            nccsp->rgrc[0].left  -= fx;
-                            nccsp->rgrc[0].right += fx;
+                    NCCALCSIZE_PARAMS* nccsp = (NCCALCSIZE_PARAMS*)lParam;
+                    // Guard frameless fullscreen windows (including Chromium fullscreen entered from WS_MAXIMIZE)
+                    // so no residual border or auto-hide taskbar inset exposes desktop background at the bottom.
+                    if ((ncStyle & WS_CAPTION) == 0 && !IsDesktopMaximizedStyle(ncStyle)) {
+                        RECT origRc = nccsp->rgrc[0];
+                        LONG origW  = origRc.right - origRc.left;
+                        LONG monW   = full.rcMonitor.right - full.rcMonitor.left;
+                        LONG colW   = monW / cols;
+                        bool coversFullH = (origRc.top <= full.rcMonitor.top && origRc.bottom >= full.rcMonitor.bottom);
+                        bool matchesFsW  = ((origW >= colW - 4 && origW <= colW + 4) || (origW >= monW - 4 && origW <= monW + 4));
+                        if (coversFullH && matchesFsW) {
                             LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
-                            if (nccsp->rgrc[0].left < origL || (isSpan && nccsp->rgrc[0].left > origL + fx * 2)) {
-                                nccsp->rgrc[0].left = origL;
-                            }
-                            if (nccsp->rgrc[0].right > origR || (isSpan && nccsp->rgrc[0].right < origR - fx * 2)) {
-                                nccsp->rgrc[0].right = origR;
-                            }
+                            if (nccsp->rgrc[0].left   > origRc.left)   nccsp->rgrc[0].left   = origRc.left;
+                            if (nccsp->rgrc[0].top    > origRc.top)    nccsp->rgrc[0].top    = origRc.top;
+                            if (nccsp->rgrc[0].right  < origRc.right)  nccsp->rgrc[0].right  = origRc.right;
+                            if (nccsp->rgrc[0].bottom < origRc.bottom) nccsp->rgrc[0].bottom = origRc.bottom;
                             return lr;
+                        }
+                    } else if (g_cfg.zeroSpillBorders && IsDesktopMaximizedStyle(ncStyle)) {
+                        int fx = 0, fy = 0;
+                        GetWindowFramePadding(hwnd, fx, fy);
+                        if (fx > 0) {
+                            LONG origL = nccsp->rgrc[0].left;
+                            LONG origR = nccsp->rgrc[0].right;
+                            LONG rectW = origR - origL;
+                            int fullWorkW = full.rcWork.right - full.rcWork.left;
+                            bool isSpan = (GetPropW(hwnd, L"SSM_SpanMax") != NULL) || !g_cfg.splitMaximize;
+                            bool needsZeroSpillTrim = isSpan
+                                ? (rectW >= fullWorkW - 8 && rectW <= fullWorkW + 4)
+                                : (rectW <= (fullWorkW / cols + 4));
+
+                            if (needsZeroSpillTrim) {
+                                nccsp->rgrc[0].left  -= fx;
+                                nccsp->rgrc[0].right += fx;
+                                LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
+                                if (nccsp->rgrc[0].left < origL || (isSpan && nccsp->rgrc[0].left > origL + fx * 2)) {
+                                    nccsp->rgrc[0].left = origL;
+                                }
+                                if (nccsp->rgrc[0].right > origR || (isSpan && nccsp->rgrc[0].right < origR - fx * 2)) {
+                                    nccsp->rgrc[0].right = origR;
+                                }
+                                return lr;
+                            }
                         }
                     }
                 }
@@ -1520,8 +1895,11 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
 
     if (uMsg == WM_GETMINMAXINFO && lParam != 0) {
         bool eligible = (!g_shuttingDown && g_cfg.enabled && !g_userExcluded && IsEligibleTopLevelWindow(hwnd));
-        bool wantSpan = eligible && (!g_cfg.splitMaximize || HasRecentSpanMaximizeIntent(hwnd) || GetPropW(hwnd, L"SSM_SpanMax") != NULL);
-        if (wantSpan && (GetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZE)) {
+        LONG mmiStyle = eligible ? GetWindowLongW(hwnd, GWL_STYLE) : 0;
+        bool isFramelessZoomedFs = eligible && ((mmiStyle & WS_MAXIMIZE) != 0) && IsFramelessFullscreenStyle(mmiStyle);
+        bool wantSpan = eligible && (!isFramelessZoomedFs) &&
+                        (!g_cfg.splitMaximize || HasRecentSpanMaximizeIntent(hwnd) || GetPropW(hwnd, L"SSM_SpanMax") != NULL);
+        if (wantSpan && IsDesktopMaximizedStyle(mmiStyle)) {
             SetPropW(hwnd, L"SSM_SpanMax", (HANDLE)1);
         }
         if (wantSpan) SetPropW(hwnd, L"SSM_InSpanMMI", (HANDLE)1);
@@ -1537,19 +1915,39 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
                 int cols = GetSurroundColumns(full);
                 if (cols > 1) {
                     g_realSurroundMon = hMon;
-                    int fx = 0, fy = 0;
-                    GetWindowFramePadding(hwnd, fx, fy);
                     MINMAXINFO* mmi = (MINMAXINFO*)lParam;
-
                     int winX = 0, winY = 0, winW = 0, winH = 0;
-                    if (wantSpan) {
-                        if (GetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZE) {
-                            SetPropW(hwnd, L"SSM_SpanMax", (HANDLE)1);
+
+                    if (isFramelessZoomedFs) {
+                        // Chromium/Electron leaves WS_MAXIMIZE set while clearing WS_CAPTION|WS_THICKFRAME in fullscreen
+                        int monW = full.rcMonitor.right - full.rcMonitor.left;
+                        int monH = full.rcMonitor.bottom - full.rcMonitor.top;
+                        if (!g_cfg.splitFullscreen || IsSpanFullscreenWanted(hwnd)) {
+                            winX = full.rcMonitor.left;
+                            winY = full.rcMonitor.top;
+                            winW = monW;
+                            winH = monH;
+                        } else {
+                            int col = GetColForHwnd(hwnd, full, cols);
+                            LONG colL = 0, colR = 0;
+                            GetColBounds(full, cols, col, colL, colR);
+                            winX = colL;
+                            winY = full.rcMonitor.top;
+                            winW = colR - colL;
+                            winH = monH;
                         }
-                        ComputeFullSpanMaxBounds(full, fx, fy, winX, winY, winW, winH);
                     } else {
-                        int col = GetColForHwnd(hwnd, full, cols);
-                        ComputeSplitMaxBounds(full, cols, col, fx, fy, winX, winY, winW, winH);
+                        int fx = 0, fy = 0;
+                        GetWindowFramePadding(hwnd, fx, fy);
+                        if (wantSpan) {
+                            if (IsDesktopMaximizedStyle(mmiStyle)) {
+                                SetPropW(hwnd, L"SSM_SpanMax", (HANDLE)1);
+                            }
+                            ComputeFullSpanMaxBounds(full, fx, fy, winX, winY, winW, winH);
+                        } else {
+                            int col = GetColForHwnd(hwnd, full, cols);
+                            ComputeSplitMaxBounds(full, cols, col, fx, fy, winX, winY, winW, winH);
+                        }
                     }
 
                     mmi->ptMaxPosition.x = winX - full.rcMonitor.left;
@@ -1570,7 +1968,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
     if (uMsg == WM_WINDOWPOSCHANGING && lParam != 0) {
         bool eligible = (!g_shuttingDown && g_cfg.enabled && !g_userExcluded && IsEligibleTopLevelWindow(hwnd));
         LONG preStyle = eligible ? GetWindowLongW(hwnd, GWL_STYLE) : 0;
-        if (eligible && (preStyle & WS_MAXIMIZE) && (!g_cfg.splitMaximize || HasRecentSpanMaximizeIntent(hwnd) || GetPropW(hwnd, L"SSM_SpanMax"))) {
+        if (eligible && IsDesktopMaximizedStyle(preStyle) && (!g_cfg.splitMaximize || HasRecentSpanMaximizeIntent(hwnd) || GetPropW(hwnd, L"SSM_SpanMax"))) {
             SetPropW(hwnd, L"SSM_SpanMax", (HANDLE)1);
         }
 
@@ -1590,7 +1988,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
                     int colW = monW / cols;
                     LONG style = GetWindowLongW(hwnd, GWL_STYLE);
 
-                    if (style & WS_MAXIMIZE) {
+                    if (IsDesktopMaximizedStyle(style)) {
                         RemovePropW(hwnd, L"SSM_SpanFS");
                         RemovePropW(hwnd, L"SSM_SpanTick");
                         RemovePropW(hwnd, L"SSM_Snapped");
@@ -1624,7 +2022,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
                         }
                         ApplyDwmCleanEdges(hwnd, true);
                     } else {
-                        if (!(wp->flags & SWP_NOSIZE) && !HasRecentSpanMaximizeIntent(hwnd)) {
+                        if (!(wp->flags & SWP_NOSIZE) && !(style & WS_MAXIMIZE) && !HasRecentSpanMaximizeIntent(hwnd)) {
                             RemovePropW(hwnd, L"SSM_SpanMax");
                         }
 
@@ -1693,7 +2091,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
 
 static void RefreshMaximizedBounds(HWND hwnd) {
     if (!hwnd || !IsEligibleTopLevelWindow(hwnd)) return;
-    if (!(GetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZE)) return;
+    if (!IsDesktopMaximizedStyle(GetWindowLongW(hwnd, GWL_STYLE))) return;
     if (!g_cfg.enabled || g_userExcluded || !g_cfg.splitMaximize) {
         ApplyDwmCleanEdges(hwnd, false);
         return;
@@ -1733,7 +2131,7 @@ static void RefreshMaximizedBounds(HWND hwnd) {
 
 static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
     if (g_shuttingDown || !fnSetWindowSubclass || !hwnd) return;
-    if (GetPropW(hwnd, L"SSM_Sub9")) {
+    if (GetPropW(hwnd, L"SSM_Sub10")) {
         if (refreshNow) RefreshMaximizedBounds(hwnd);
         return;
     }
@@ -1741,7 +2139,7 @@ static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
     if (GetWindowThreadProcessId(hwnd, NULL) != GetCurrentThreadId()) return;
 
     if (fnSetWindowSubclass(hwnd, SubclassProc, kSubclassId, 0)) {
-        SetPropW(hwnd, L"SSM_Sub9", (HANDLE)1);
+        SetPropW(hwnd, L"SSM_Sub10", (HANDLE)1);
         if (IsWindowVisible(hwnd)) {
             SetPropW(hwnd, L"SSM_InitPos", (HANDLE)1);
         }
@@ -1766,7 +2164,7 @@ static void DetachCurrentThreadSubclasses() {
             RemovePropW(h, L"SSM_MoveTick");
             RemovePropW(h, L"SSM_MoveCol");
             fnRemoveWindowSubclass(h, SubclassProc, kSubclassId);
-            RemovePropW(h, L"SSM_Sub9");
+            RemovePropW(h, L"SSM_Sub10");
             g_subHwnds[i] = NULL;
         }
     }
