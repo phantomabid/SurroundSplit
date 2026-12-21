@@ -533,6 +533,7 @@ static void HandleMoveColumnHotkey(int delta) {
 
     RECT rc;
     if (!GetWindowRect(fg, &rc)) return;
+    int monW = full.rcMonitor.right - full.rcMonitor.left;
     int monH = full.rcMonitor.bottom - full.rcMonitor.top;
     int colW = monW / cols;
     int w = rc.right - rc.left;
