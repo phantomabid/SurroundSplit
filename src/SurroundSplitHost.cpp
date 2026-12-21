@@ -87,7 +87,8 @@ enum TrayMenuId {
     IDM_RELOAD_CONFIG    = 1032,
     IDM_HIDE_TRAY        = 1033,
     IDM_GATHER_WINDOWS   = 1034,
-    IDM_PIN_TOPMOST      = 1035,
+    IDM_PIN_TOPMOST = 1035,
+    IDM_TBANIM_INSTANT = 1040, IDM_TBANIM_ULTRA = 1041, IDM_TBANIM_FAST = 1042, IDM_TBANIM_CRISP = 1043,
     IDM_EXIT             = 1099
 };
 
@@ -105,7 +106,8 @@ enum GuiCtrlId {
     IDC_CMB_GRID         = 2011,
     IDC_CMB_SPANMOD      = 2012,
     IDC_EDT_BEZELGAP     = 2013,
-    IDC_EDT_EXCLUDED     = 2014,
+    IDC_EDT_EXCLUDED        = 2014,
+    IDC_CMB_TBANIM          = 2015,
     IDC_BTN_SAVE         = 2020,
     IDC_BTN_GATHER       = 2021,
     IDC_BTN_FIXNV        = 2022,
@@ -164,7 +166,7 @@ enum HostTimerId {
     TIMER_TASKBAR_WAKE = 1
 };
 
-static HostConfig       g_hcfg = { true, 0, 3000, 0, true, true, true, true, true, 1, MOD_SHIFT, VK_F11, true, true, true, true, {0} };
+static HostConfig       g_hcfg = { true, 0, 3000, 0, true, true, true, true, true, 35, 1, MOD_SHIFT, VK_F11, true, true, true, true, {0} };
 static wchar_t          g_dirPath[MAX_PATH]       = { 0 };
 static wchar_t          g_iniPath[MAX_PATH]       = { 0 };
 static wchar_t          g_backupIniPath[MAX_PATH] = { 0 };
@@ -218,7 +220,10 @@ static void LoadHostConfig() {
     g_hcfg.splitFullscreen     = GetPrivateProfileIntW(L"General", L"SplitFullscreen", 1, g_iniPath) != 0;
     g_hcfg.zeroSpillBorders    = GetPrivateProfileIntW(L"General", L"ZeroSpillBorders", 1, g_iniPath) != 0;
     g_hcfg.autoFixBezelSpawns  = GetPrivateProfileIntW(L"General", L"AutoFixBezelSpawns", 1, g_iniPath) != 0;
-    g_hcfg.fastTaskbar         = GetPrivateProfileIntW(L"General", L"FastTaskbar", 1, g_iniPath) != 0;
+    g_hcfg.fastTaskbar = GetPrivateProfileIntW(L"General", L"FastTaskbar", 1, g_iniPath) != 0;
+    g_hcfg.taskbarAnimMs = GetPrivateProfileIntW(L"General", L"TaskbarAnimMs", 35, g_iniPath);
+    if (g_hcfg.taskbarAnimMs < 0) g_hcfg.taskbarAnimMs = 0;
+    if (g_hcfg.taskbarAnimMs > 500) g_hcfg.taskbarAnimMs = 500;
     g_hcfg.spanModifier        = GetPrivateProfileIntW(L"General", L"SpanModifier", 1, g_iniPath);
     g_hcfg.spanHotkeyModifiers = GetPrivateProfileIntW(L"General", L"SpanHotkeyModifiers", MOD_SHIFT, g_iniPath);
     g_hcfg.spanHotkeyVk        = GetPrivateProfileIntW(L"General", L"SpanHotkeyVk", VK_F11, g_iniPath);
@@ -267,8 +272,8 @@ static void UpdateTrayIcon() {
     if (!g_hTrayWnd) return;
     if (g_hcfg.trayIcon) {
         wcscpy_s(g_nid.szTip, g_hcfg.enabled
-            ? L"SurroundSplit v2.4.1 (Active - Double-click for Settings)"
-            : L"SurroundSplit v2.4.1 (Paused - Double-click for Settings)");
+            ? L"SurroundSplit v2.4.2 (Active - Double-click for Settings)"
+            : L"SurroundSplit v2.4.2 (Paused - Double-click for Settings)");
         if (!g_trayAdded) {
             g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &g_nid) == TRUE);
         } else {
@@ -1307,7 +1312,7 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box, UINT dpi) {
     HGDIOBJ oldFont = SelectObject(hdc, g_hFontBold);
     SetTextColor(hdc, RGB(240, 246, 255));
     RECT titleRc = { box.left + ScalePx(22, dpi), box.top + ScalePx(12, dpi), box.right - ScalePx(290, dpi), box.top + ScalePx(36, dpi) };
-    DrawTextW(hdc, L"SurroundSplit v2.4.1 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(hdc, L"SurroundSplit v2.4.2 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     bool nvBugActive = g_nvBugActive;
     RECT pillRc = { box.right - ScalePx(276, dpi), box.top + ScalePx(11, dpi), box.right - ScalePx(22, dpi), box.top + ScalePx(35, dpi) };
@@ -1424,6 +1429,13 @@ static void PopulateSettingsControls() {
     else modIdx = 3;
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CMB_SPANMOD, CB_SETCURSEL, modIdx, 0);
 
+    int tbIdx = 1;
+    if (g_hcfg.taskbarAnimMs <= 10) tbIdx = 0;
+    else if (g_hcfg.taskbarAnimMs <= 55) tbIdx = 1;
+    else if (g_hcfg.taskbarAnimMs <= 95) tbIdx = 2;
+    else tbIdx = 3;
+    SendDlgItemMessageW(g_hSettingsWnd, IDC_CMB_TBANIM, CB_SETCURSEL, tbIdx, 0);
+
     SetDlgItemInt(g_hSettingsWnd, IDC_EDT_BEZELGAP, (UINT)g_hcfg.bezelGapPx, FALSE);
     SetDlgItemTextW(g_hSettingsWnd, IDC_EDT_EXCLUDED, g_hcfg.excludedProcesses);
 }
@@ -1448,6 +1460,9 @@ static void SaveSettingsFromControls() {
     int modIdx = (int)SendDlgItemMessageW(g_hSettingsWnd, IDC_CMB_SPANMOD, CB_GETCURSEL, 0, 0);
     int modVal = (modIdx == 0) ? 1 : (modIdx == 1 ? 2 : (modIdx == 2 ? 3 : 0));
     WriteIniInt(L"SpanModifier", modVal);
+    int tbIdx = (int)SendDlgItemMessageW(g_hSettingsWnd, IDC_CMB_TBANIM, CB_GETCURSEL, 0, 0);
+    int tbVal = (tbIdx == 0) ? 1 : (tbIdx == 1 ? 35 : (tbIdx == 2 ? 75 : 120));
+    WriteIniInt(L"TaskbarAnimMs", tbVal);
 
     BOOL ok = FALSE;
     UINT gap = GetDlgItemInt(g_hSettingsWnd, IDC_EDT_BEZELGAP, &ok, FALSE);
@@ -1478,7 +1493,8 @@ enum StaticLabelId {
     IDC_LBL_BEZELGAP = 2102,
     IDC_LBL_SPANMOD  = 2103,
     IDC_LBL_TOGGLE   = 2104,
-    IDC_LBL_EXCLUDED = 2105
+    IDC_LBL_EXCLUDED = 2105,
+    IDC_LBL_TBANIM   = 2106
 };
 
 static HWND AddChildCtrl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
@@ -1529,12 +1545,14 @@ static void RebuildUiFontsAndLayout(HWND hwnd, UINT dpi) {
         { IDC_LBL_SPANMOD,  xL,                y + ScalePx(40, dpi),ScalePx(168, dpi), ScalePx(22, dpi) },
         { IDC_CMB_SPANMOD,  ScalePx(194, dpi), y + ScalePx(36, dpi),ScalePx(266, dpi), ScalePx(180, dpi) },
         { IDC_LBL_TOGGLE,   ScalePx(480, dpi), y + ScalePx(40, dpi),ScalePx(218, dpi), ScalePx(22, dpi) },
-        { IDC_LBL_EXCLUDED, xL,                y + ScalePx(76, dpi),ScalePx(168, dpi), ScalePx(22, dpi) },
-        { IDC_EDT_EXCLUDED, ScalePx(194, dpi), y + ScalePx(72, dpi),ScalePx(504, dpi), ScalePx(25, dpi) },
-        { IDC_BTN_SAVE,     xL,                y + ScalePx(114, dpi),ScalePx(174, dpi),ScalePx(34, dpi) },
-        { IDC_BTN_GATHER,   ScalePx(208, dpi), y + ScalePx(114, dpi),ScalePx(154, dpi),ScalePx(34, dpi) },
-        { IDC_BTN_FIXNV,    ScalePx(374, dpi), y + ScalePx(114, dpi),ScalePx(174, dpi),ScalePx(34, dpi) },
-        { IDC_BTN_CLOSE,    ScalePx(560, dpi), y + ScalePx(114, dpi),ScalePx(138, dpi),ScalePx(34, dpi) }
+        { IDC_LBL_TBANIM,   xL,                y + ScalePx(76, dpi),  ScalePx(168, dpi), ScalePx(22, dpi) },
+        { IDC_CMB_TBANIM,   ScalePx(194, dpi), y + ScalePx(72, dpi),  ScalePx(504, dpi), ScalePx(180, dpi) },
+        { IDC_LBL_EXCLUDED, xL,                y + ScalePx(112, dpi), ScalePx(168, dpi), ScalePx(22, dpi) },
+        { IDC_EDT_EXCLUDED, ScalePx(194, dpi), y + ScalePx(108, dpi), ScalePx(504, dpi), ScalePx(25, dpi) },
+        { IDC_BTN_SAVE,     xL,                y + ScalePx(150, dpi),ScalePx(174, dpi),ScalePx(34, dpi) },
+        { IDC_BTN_GATHER,   ScalePx(208, dpi), y + ScalePx(150, dpi),ScalePx(154, dpi),ScalePx(34, dpi) },
+        { IDC_BTN_FIXNV,    ScalePx(374, dpi), y + ScalePx(150, dpi),ScalePx(174, dpi),ScalePx(34, dpi) },
+        { IDC_BTN_CLOSE,    ScalePx(560, dpi), y + ScalePx(150, dpi),ScalePx(138, dpi),ScalePx(34, dpi) }
     };
     for (size_t i = 0; i < sizeof(tail) / sizeof(tail[0]); ++i) {
         HWND c = GetDlgItem(hwnd, tail[i].id);
@@ -1581,6 +1599,13 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         SendMessageW(hMod, CB_ADDSTRING, 0, (LPARAM)L"Disabled");
 
         AddChildCtrl(hwnd, L"STATIC", L"Toggle: Shift+F11 / Win+Alt+S", SS_NOPREFIX, 0, 0, 10, 10, IDC_LBL_TOGGLE);
+
+        AddChildCtrl(hwnd, L"STATIC", L"Taskbar Slide Speed:", SS_NOPREFIX, 0, 0, 10, 10, IDC_LBL_TBANIM);
+        HWND hTbAnim = AddChildCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 0, 10, 100, IDC_CMB_TBANIM);
+        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Instant (0-1 ms - Zero Slide Animation)");
+        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Ultra-Fast (35 ms - ~10x Faster than Windows Default)");
+        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Fast (75 ms - ~5x Faster DWM Slide)");
+        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Smooth Fast (120 ms - ~3x Faster DWM Slide)");
         AddChildCtrl(hwnd, L"STATIC", L"Excluded Apps (.exe):", SS_NOPREFIX, 0, 0, 10, 10, IDC_LBL_EXCLUDED);
         CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 0, 0, 10, 10, hwnd, (HMENU)IDC_EDT_EXCLUDED, GetModuleHandleW(NULL), NULL);
 
@@ -1656,7 +1681,7 @@ static void OpenSettingsWindow() {
         RegisterClassExW(&wc);
 
         UINT dpi = GetUiDpiForHwnd(NULL);
-        RECT wr = { 0, 0, ScalePx(720, dpi), ScalePx(579, dpi) };
+        RECT wr = { 0, 0, ScalePx(720, dpi), ScalePx(615, dpi) };
         DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         AdjustWindowRect(&wr, style, FALSE);
         int winW = wr.right - wr.left;
@@ -1682,7 +1707,7 @@ static void OpenSettingsWindow() {
 
         g_hSettingsWnd = CreateWindowExW(
             0, L"SurroundSplitSettingsWnd",
-            L"SurroundSplit v2.4.1 \u2014 Settings & Multi-Monitor Dashboard",
+            L"SurroundSplit v2.4.2 \u2014 Settings & Multi-Monitor Dashboard",
             style, startX, startY, winW, winH,
             NULL, NULL, hInst, NULL);
     }
@@ -1707,7 +1732,14 @@ static void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.splitFullscreen ? MF_CHECKED : 0),    IDM_TOGGLE_FS,         L"Single-Monitor Fullscreen && F11");
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.zeroSpillBorders ? MF_CHECKED : 0),   IDM_TOGGLE_ZEROSPILL,  L"Zero-Spill Seamless Borders");
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.autoFixBezelSpawns ? MF_CHECKED : 0), IDM_TOGGLE_BEZELSPAWN,  L"Auto-Center Bezel-Split Popups");
-    AppendMenuW(hMenu, MF_STRING | (g_hcfg.fastTaskbar ? MF_CHECKED : 0),        IDM_TOGGLE_FASTTASKBAR, L"Instant Auto-Hide Taskbar (Zero Delay)");
+    AppendMenuW(hMenu, MF_STRING | (g_hcfg.fastTaskbar ? MF_CHECKED : 0),       IDM_TOGGLE_FASTTASKBAR, L"Instant Auto-Hide Taskbar (Zero Delay)");
+    HMENU hTbAnim = CreatePopupMenu();
+    int curAnim = g_hcfg.taskbarAnimMs;
+    AppendMenuW(hTbAnim, MF_STRING | (curAnim <= 10 ? MF_CHECKED : 0),                 IDM_TBANIM_INSTANT, L"Instant (0-1 ms - Zero Slide)");
+    AppendMenuW(hTbAnim, MF_STRING | (curAnim > 10 && curAnim <= 55 ? MF_CHECKED : 0), IDM_TBANIM_ULTRA,   L"Ultra-Fast (35 ms - 10x Faster)");
+    AppendMenuW(hTbAnim, MF_STRING | (curAnim > 55 && curAnim <= 95 ? MF_CHECKED : 0), IDM_TBANIM_FAST,    L"Fast (75 ms - 5x Faster)");
+    AppendMenuW(hTbAnim, MF_STRING | (curAnim > 95 ? MF_CHECKED : 0),                  IDM_TBANIM_CRISP,   L"Smooth Fast (120 ms - 3x Faster)");
+    AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hTbAnim, L"Taskbar Animation Speed");
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.moveMonitorHotkeys ? MF_CHECKED : 0), IDM_TOGGLE_MOVEKEYS,   L"Monitor Hop && Power Hotkeys");
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.snapHotkeys ? MF_CHECKED : 0),        IDM_TOGGLE_SNAPKEYS,   L"Half && Quarter Tiling Hotkeys");
 
@@ -1775,6 +1807,10 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             case IDM_TOGGLE_ZEROSPILL:  WriteIniInt(L"ZeroSpillBorders",   g_hcfg.zeroSpillBorders ? 0 : 1);   ReloadAndBroadcast(); break;
             case IDM_TOGGLE_BEZELSPAWN:  WriteIniInt(L"AutoFixBezelSpawns", g_hcfg.autoFixBezelSpawns ? 0 : 1); ReloadAndBroadcast(); break;
             case IDM_TOGGLE_FASTTASKBAR: WriteIniInt(L"FastTaskbar",        g_hcfg.fastTaskbar ? 0 : 1);        ReloadAndBroadcast(); break;
+        case IDM_TBANIM_INSTANT: WriteIniInt(L"TaskbarAnimMs", 1);   ReloadAndBroadcast(); break;
+        case IDM_TBANIM_ULTRA:   WriteIniInt(L"TaskbarAnimMs", 35);  ReloadAndBroadcast(); break;
+        case IDM_TBANIM_FAST:    WriteIniInt(L"TaskbarAnimMs", 75);  ReloadAndBroadcast(); break;
+        case IDM_TBANIM_CRISP:   WriteIniInt(L"TaskbarAnimMs", 120); ReloadAndBroadcast(); break;
             case IDM_TOGGLE_MOVEKEYS:   WriteIniInt(L"MoveMonitorHotkeys", g_hcfg.moveMonitorHotkeys ? 0 : 1); ReloadAndBroadcast(); break;
             case IDM_TOGGLE_SNAPKEYS:   WriteIniInt(L"SnapHotkeys",        g_hcfg.snapHotkeys ? 0 : 1);        ReloadAndBroadcast(); break;
             case IDM_GRID_AUTO:         WriteIniInt(L"GridColumns", 0); ReloadAndBroadcast(); break;
