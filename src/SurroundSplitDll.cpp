@@ -37,12 +37,18 @@
 #ifndef GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
 #define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 0x00000004
 #endif
+#ifndef TME_HOVER
+#define TME_HOVER 0x00000001
+#endif
+#ifndef HOVER_DEFAULT
+#define HOVER_DEFAULT 0xFFFFFFFF
+#endif
 
 static const HMONITOR HMON_VIRTUAL_FULL = (HMONITOR)(ULONG_PTR)0x7FFE5350;
 static const HMONITOR HMON_VIRTUAL_COL1 = (HMONITOR)(ULONG_PTR)0x7FFE5353;
 static const HMONITOR HMON_VIRTUAL_COL2 = (HMONITOR)(ULONG_PTR)0x7FFE5354;
 static const HMONITOR HMON_VIRTUAL_COL3 = (HMONITOR)(ULONG_PTR)0x7FFE5355;
-static const UINT_PTR kSubclassId       = 0x53534D27;
+static const UINT_PTR kSubclassId       = 0x53534D28;
 static const COLORREF kPinnedBorderRgb  = RGB(0, 188, 242);
 
 static LONG MinL(LONG a, LONG b) { return (a < b) ? a : b; }
@@ -57,10 +63,11 @@ struct SplitConfig {
     bool splitFullscreen;
     bool zeroSpillBorders;
     bool autoFixBezelSpawns;
+    bool fastTaskbar;
     int  spanModifier;       // 0 = None, 1 = Shift, 2 = Ctrl, 3 = Alt
 };
 
-static SplitConfig g_cfg = { true, 0, 3000, 0, true, true, true, true, 1 };
+static SplitConfig g_cfg = { true, 0, 3000, 0, true, true, true, true, true, 1 };
 static wchar_t     g_iniPath[MAX_PATH]     = { 0 };
 static wchar_t     g_exeBaseName[MAX_PATH] = { 0 };
 static bool        g_userExcluded          = false;
@@ -81,6 +88,10 @@ typedef HMODULE  (WINAPI *PFN_LoadLibraryExA)(LPCSTR, HANDLE, DWORD);
 typedef UINT     (WINAPI *PFN_GetDpiForWindow)(HWND);
 typedef int      (WINAPI *PFN_GetSystemMetricsForDpi)(int, UINT);
 typedef BOOL     (WINAPI *PFN_IsWindowArranged)(HWND);
+typedef UINT_PTR (WINAPI *PFN_SetTimer)(HWND, UINT_PTR, UINT, TIMERPROC);
+typedef BOOL     (WINAPI *PFN_TrackMouseEvent)(LPTRACKMOUSEEVENT);
+typedef VOID     (WINAPI *PFN_SetThreadpoolTimer)(PVOID, PFILETIME, DWORD, DWORD);
+typedef BOOL     (WINAPI *PFN_SetThreadpoolTimerEx)(PVOID, PFILETIME, DWORD, DWORD);
 
 typedef LRESULT  (CALLBACK *SUBCLASSPROC_T)(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 typedef BOOL     (WINAPI *PFN_SetWindowSubclass)(HWND, SUBCLASSPROC_T, UINT_PTR, DWORD_PTR);
@@ -103,6 +114,10 @@ static PFN_LoadLibraryExA         Real_LoadLibraryExA         = NULL;
 static PFN_GetDpiForWindow        fnGetDpiForWindow           = NULL;
 static PFN_GetSystemMetricsForDpi fnGetSystemMetricsForDpi    = NULL;
 static PFN_IsWindowArranged       fnIsWindowArranged          = NULL;
+static PFN_SetTimer               Real_SetTimer               = NULL;
+static PFN_TrackMouseEvent        Real_TrackMouseEvent        = NULL;
+static PFN_SetThreadpoolTimer     Real_SetThreadpoolTimer     = NULL;
+static PFN_SetThreadpoolTimerEx   Real_SetThreadpoolTimerEx   = NULL;
 
 static PFN_SetWindowSubclass      fnSetWindowSubclass         = NULL;
 static PFN_RemoveWindowSubclass   fnRemoveWindowSubclass      = NULL;
@@ -113,8 +128,10 @@ static bool             g_skipProcess      = false;
 static bool             g_isExplorer       = false;
 static INIT_ONCE        g_initOnce         = INIT_ONCE_STATIC_INIT;
 static HMONITOR         g_realSurroundMon  = NULL;
-static volatile LONG    g_shuttingDown     = 0;
-static volatile LONG    g_lastReloadTick   = 0;
+static volatile LONG    g_shuttingDown       = 0;
+static volatile LONG    g_lastReloadTick     = 0;
+static volatile LONG    g_lastExpPatchTick   = 0;
+static volatile LONG    g_expTaskbarViewDone = 0;
 static UINT             g_msgAttach        = 0;
 static UINT             g_msgDetach        = 0;
 static UINT             g_msgReload        = 0;
@@ -171,6 +188,7 @@ static void LoadConfig() {
     g_cfg.splitFullscreen    = GetPrivateProfileIntW(L"General", L"SplitFullscreen", 1, g_iniPath) != 0;
     g_cfg.zeroSpillBorders   = GetPrivateProfileIntW(L"General", L"ZeroSpillBorders", 1, g_iniPath) != 0;
     g_cfg.autoFixBezelSpawns = GetPrivateProfileIntW(L"General", L"AutoFixBezelSpawns", 1, g_iniPath) != 0;
+    g_cfg.fastTaskbar        = GetPrivateProfileIntW(L"General", L"FastTaskbar", 1, g_iniPath) != 0;
     g_cfg.spanModifier       = GetPrivateProfileIntW(L"General", L"SpanModifier", 1, g_iniPath);
 
     wchar_t excl[1024];
@@ -797,8 +815,177 @@ static void PatchOrRestoreModuleIAT(HMODULE hMod, bool restore) {
     }
 }
 
+static bool IsTaskbarOrChildHwnd(HWND hwnd) {
+    if (!hwnd) return false;
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (!root) root = hwnd;
+    wchar_t cls[32];
+    cls[0] = L'\0';
+    if (GetClassNameW(root, cls, 32) <= 0) return false;
+    return (_wcsicmp(cls, L"Shell_TrayWnd") == 0 || _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0);
+}
+
+static bool IsCursorOnTaskbarOrWakeEdge() {
+    POINT pt;
+    if (!GetCursorPos(&pt)) return false;
+    HMONITOR hMon = Real_MonitorFromPoint ? Real_MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) : MonitorFromPoint(pt, MONITOR_DEFAULTTONULL);
+    if (hMon) {
+        MONITORINFO mi;
+        ZeroMemory(&mi, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        BOOL ok = Real_GetMonitorInfoW ? Real_GetMonitorInfoW(hMon, &mi) : GetMonitorInfoW(hMon, &mi);
+        if (ok) {
+            if (pt.y >= mi.rcMonitor.bottom - 6 || pt.y <= mi.rcMonitor.top + 6 ||
+                pt.x <= mi.rcMonitor.left + 6   || pt.x >= mi.rcMonitor.right - 6) {
+                return true;
+            }
+        }
+    }
+    HWND hTray = FindWindowW(L"Shell_TrayWnd", NULL);
+    RECT tr;
+    if (hTray && GetWindowRect(hTray, &tr) && PtInRect(&tr, pt)) return true;
+    HWND hSec = NULL;
+    while ((hSec = FindWindowExW(NULL, hSec, L"Shell_SecondaryTrayWnd", NULL)) != NULL) {
+        if (GetWindowRect(hSec, &tr) && PtInRect(&tr, pt)) return true;
+    }
+    return false;
+}
+
+static UINT_PTR WINAPI Hook_ExplorerSetTimer(HWND hWnd, UINT_PTR nIDEvent, UINT uElapse, TIMERPROC lpTimerFunc) {
+    // Timer ID 3 (kTrayUITimerUnhide) controls Shell_TrayWnd / Shell_SecondaryTrayWnd hover unhide delay
+    if (!g_shuttingDown && g_cfg.enabled && g_cfg.fastTaskbar && hWnd != NULL &&
+        nIDEvent == 3 && uElapse > 10 && IsTaskbarOrChildHwnd(hWnd)) {
+        uElapse = 0;
+    }
+    return Real_SetTimer ? Real_SetTimer(hWnd, nIDEvent, uElapse, lpTimerFunc) : 0;
+}
+
+static BOOL WINAPI Hook_ExplorerTrackMouseEvent(LPTRACKMOUSEEVENT lpEventTrack) {
+    if (!g_shuttingDown && g_cfg.enabled && g_cfg.fastTaskbar &&
+        lpEventTrack != NULL && lpEventTrack->cbSize == sizeof(TRACKMOUSEEVENT) &&
+        (lpEventTrack->dwFlags & TME_HOVER) != 0 &&
+        (lpEventTrack->dwHoverTime == HOVER_DEFAULT || lpEventTrack->dwHoverTime > 15) &&
+        IsTaskbarOrChildHwnd(lpEventTrack->hwndTrack)) {
+        TRACKMOUSEEVENT fastTme = *lpEventTrack;
+        fastTme.dwHoverTime = 10;
+        return Real_TrackMouseEvent ? Real_TrackMouseEvent(&fastTme) : FALSE;
+    }
+    return Real_TrackMouseEvent ? Real_TrackMouseEvent(lpEventTrack) : FALSE;
+}
+
+static bool ClampTaskbarHoverDueTime(const FILETIME* pftIn, DWORD msPeriod, FILETIME& ftOut) {
+    if (g_shuttingDown || !g_cfg.enabled || !g_cfg.fastTaskbar || !pftIn || msPeriod != 0) return false;
+    ULARGE_INTEGER uli;
+    uli.LowPart  = pftIn->dwLowDateTime;
+    uli.HighPart = pftIn->dwHighDateTime;
+    LONGLONG due = (LONGLONG)uli.QuadPart;
+    // Negative FILETIME is relative delay in 100-ns ticks. Target 35ms..550ms one-shot hover/expand delays while pointer is at wake edge or over taskbar.
+    if (due <= -350000LL && due >= -5500000LL && IsCursorOnTaskbarOrWakeEdge()) {
+        ULARGE_INTEGER outUli;
+        outUli.QuadPart = (ULONGLONG)(-100000LL); // 10 ms
+        ftOut.dwLowDateTime  = outUli.LowPart;
+        ftOut.dwHighDateTime = outUli.HighPart;
+        return true;
+    }
+    return false;
+}
+
+static VOID WINAPI Hook_ExplorerSetThreadpoolTimer(PVOID pti, PFILETIME pftDueTime, DWORD msPeriod, DWORD msWindowLength) {
+    if (!Real_SetThreadpoolTimer) return;
+    FILETIME fastFt;
+    if (ClampTaskbarHoverDueTime(pftDueTime, msPeriod, fastFt)) {
+        Real_SetThreadpoolTimer(pti, &fastFt, msPeriod, msWindowLength);
+        return;
+    }
+    Real_SetThreadpoolTimer(pti, pftDueTime, msPeriod, msWindowLength);
+}
+
+static BOOL WINAPI Hook_ExplorerSetThreadpoolTimerEx(PVOID pti, PFILETIME pftDueTime, DWORD msPeriod, DWORD msWindowLength) {
+    if (!Real_SetThreadpoolTimerEx) return FALSE;
+    FILETIME fastFt;
+    if (ClampTaskbarHoverDueTime(pftDueTime, msPeriod, fastFt)) {
+        return Real_SetThreadpoolTimerEx(pti, &fastFt, msPeriod, msWindowLength);
+    }
+    return Real_SetThreadpoolTimerEx(pti, pftDueTime, msPeriod, msWindowLength);
+}
+
+static bool PatchExplorerSingleModuleTimingIAT(HMODULE hMod, bool restore) {
+    if (!hMod || hMod == g_hSelf) return false;
+    HMODULE tmp = NULL;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)hMod, &tmp) || tmp != hMod) {
+        return false;
+    }
+    BYTE* baseAddr = (BYTE*)hMod;
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)baseAddr;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(baseAddr + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    IMAGE_DATA_DIRECTORY impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (impDir.VirtualAddress == 0 || impDir.Size == 0) return false;
+
+    HookPair pairs[] = {
+        { (FARPROC)Real_SetTimer,             (FARPROC)Hook_ExplorerSetTimer             },
+        { (FARPROC)Real_TrackMouseEvent,      (FARPROC)Hook_ExplorerTrackMouseEvent      },
+        { (FARPROC)Real_SetThreadpoolTimer,   (FARPROC)Hook_ExplorerSetThreadpoolTimer   },
+        { (FARPROC)Real_SetThreadpoolTimerEx, (FARPROC)Hook_ExplorerSetThreadpoolTimerEx }
+    };
+
+    bool anyHit = false;
+    IMAGE_IMPORT_DESCRIPTOR* desc = (IMAGE_IMPORT_DESCRIPTOR*)(baseAddr + impDir.VirtualAddress);
+    for (; desc->Name != 0; ++desc) {
+        if (!desc->FirstThunk) continue;
+        IMAGE_THUNK_DATA* thunk = (IMAGE_THUNK_DATA*)(baseAddr + desc->FirstThunk);
+        for (; thunk->u1.Function != 0; ++thunk) {
+            FARPROC cur = (FARPROC)thunk->u1.Function;
+            for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+                FARPROC match = restore ? pairs[i].detour : pairs[i].target;
+                FARPROC repl  = restore ? pairs[i].target : pairs[i].detour;
+                if (match && repl && cur == match) {
+                    DWORD oldProt = 0;
+                    if (VirtualProtect(&thunk->u1.Function, sizeof(ULONG_PTR), PAGE_READWRITE, &oldProt)) {
+                        thunk->u1.Function = (ULONG_PTR)repl;
+                        VirtualProtect(&thunk->u1.Function, sizeof(ULONG_PTR), oldProt, &oldProt);
+                        anyHit = true;
+                    }
+                    break;
+                } else if (!restore && pairs[i].detour && cur == pairs[i].detour) {
+                    anyHit = true;
+                    break;
+                }
+            }
+        }
+    }
+    return anyHit;
+}
+
+static void PatchOrRestoreExplorerTaskbarIAT(bool restore) {
+    if (!g_isExplorer || !g_lockReady) return;
+    EnterCriticalSection(&g_lock);
+    HMODULE hTaskbar = GetModuleHandleW(L"taskbar.dll");
+    HMODULE hExplorerExe = GetModuleHandleW(NULL);
+    HMODULE hView = GetModuleHandleW(L"Taskbar.View.dll");
+    if (!hView) hView = GetModuleHandleW(L"ExplorerExtensions.dll");
+
+    if (hTaskbar) PatchExplorerSingleModuleTimingIAT(hTaskbar, restore);
+    else if (hExplorerExe) PatchExplorerSingleModuleTimingIAT(hExplorerExe, restore);
+
+    if (hView) {
+        if (PatchExplorerSingleModuleTimingIAT(hView, restore) && !restore) {
+            InterlockedExchange(&g_expTaskbarViewDone, 1);
+        }
+    }
+    if (restore) {
+        InterlockedExchange(&g_expTaskbarViewDone, 0);
+    }
+    LeaveCriticalSection(&g_lock);
+}
+
 static void UnpatchAllModules() {
-    if (!g_lockReady || g_isExplorer) return;
+    if (!g_lockReady) return;
+    if (g_isExplorer) {
+        PatchOrRestoreExplorerTaskbarIAT(true);
+        return;
+    }
     EnterCriticalSection(&g_lock);
     for (int i = 0; i < g_patchedModCount; ++i) {
         PatchOrRestoreModuleIAT(g_patchedMods[i], true);
@@ -834,7 +1021,14 @@ static BOOL CALLBACK InitProcessOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         Real_LoadLibraryW   = (PFN_LoadLibraryW)GetProcAddress(hKernel32, "LoadLibraryW");
         Real_LoadLibraryA   = (PFN_LoadLibraryA)GetProcAddress(hKernel32, "LoadLibraryA");
         Real_LoadLibraryExW = (PFN_LoadLibraryExW)GetProcAddress(hKernel32, "LoadLibraryExW");
-        Real_LoadLibraryExA = (PFN_LoadLibraryExA)GetProcAddress(hKernel32, "LoadLibraryExA");
+        Real_LoadLibraryExA      = (PFN_LoadLibraryExA)GetProcAddress(hKernel32, "LoadLibraryExA");
+        Real_SetThreadpoolTimer  = (PFN_SetThreadpoolTimer)GetProcAddress(hKernel32, "SetThreadpoolTimer");
+        Real_SetThreadpoolTimerEx= (PFN_SetThreadpoolTimerEx)GetProcAddress(hKernel32, "SetThreadpoolTimerEx");
+    }
+    HMODULE hKernelBase = GetModuleHandleW(L"kernelbase.dll");
+    if (hKernelBase) {
+        if (!Real_SetThreadpoolTimer)   Real_SetThreadpoolTimer   = (PFN_SetThreadpoolTimer)GetProcAddress(hKernelBase, "SetThreadpoolTimer");
+        if (!Real_SetThreadpoolTimerEx) Real_SetThreadpoolTimerEx = (PFN_SetThreadpoolTimerEx)GetProcAddress(hKernelBase, "SetThreadpoolTimerEx");
     }
     if (hUser32) {
         Real_EnumDisplayMonitors = (PFN_EnumDisplayMonitors)GetProcAddress(hUser32, "EnumDisplayMonitors");
@@ -847,6 +1041,8 @@ static BOOL CALLBACK InitProcessOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         fnGetDpiForWindow        = (PFN_GetDpiForWindow)GetProcAddress(hUser32, "GetDpiForWindow");
         fnGetSystemMetricsForDpi = (PFN_GetSystemMetricsForDpi)GetProcAddress(hUser32, "GetSystemMetricsForDpi");
         fnIsWindowArranged       = (PFN_IsWindowArranged)GetProcAddress(hUser32, "IsWindowArranged");
+        Real_SetTimer            = (PFN_SetTimer)GetProcAddress(hUser32, "SetTimer");
+        Real_TrackMouseEvent     = (PFN_TrackMouseEvent)GetProcAddress(hUser32, "TrackMouseEvent");
     }
     if (hShcore) {
         Real_GetDpiForMonitor = (PFN_GetDpiForMonitor)GetProcAddress(hShcore, "GetDpiForMonitor");
@@ -885,12 +1081,17 @@ static BOOL CALLBACK InitProcessOnceCallback(PINIT_ONCE, PVOID, PVOID*) {
         if (ResolveRealSurroundMonitor() != NULL) {
             EnumWindows(NotifyDisplayChangeEnumProc, (LPARAM)GetCurrentProcessId());
         }
+    } else if (g_cfg.enabled && g_cfg.fastTaskbar) {
+        PatchOrRestoreExplorerTaskbarIAT(false);
     }
     return TRUE;
 }
 
 static void RepatchLoadedModulesOnReattach() {
-    if (g_isExplorer) return;
+    if (g_isExplorer) {
+        if (g_cfg.enabled && g_cfg.fastTaskbar) PatchOrRestoreExplorerTaskbarIAT(false);
+        return;
+    }
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
     if (snap != INVALID_HANDLE_VALUE) {
         MODULEENTRY32W me;
@@ -982,10 +1183,11 @@ static void AdjustWorkRectForAutoHideTaskbar(const MONITORINFOEXW& full, RECT& w
             if (Real_GetMonitorInfoW(hTrayMon, &tmi) && EqualRect(&tmi.rcMonitor, &full.rcMonitor)) {
                 RECT tr;
                 if (GetWindowRect(hTray, &tr)) {
-                    if (tr.top >= full.rcMonitor.bottom - 64) work.bottom -= 1;
-                    else if (tr.bottom <= full.rcMonitor.top + 64) work.top += 1;
-                    else if (tr.right <= full.rcMonitor.left + 64 && work.left == full.rcMonitor.left) work.left += 1;
-                    else if (tr.left >= full.rcMonitor.right - 64 && work.right == full.rcMonitor.right) work.right -= 1;
+                    int wakePx = g_cfg.fastTaskbar ? 2 : 1;
+                    if (tr.top >= full.rcMonitor.bottom - 64) work.bottom -= wakePx;
+                    else if (tr.bottom <= full.rcMonitor.top + 64) work.top += wakePx;
+                    else if (tr.right <= full.rcMonitor.left + 64 && work.left == full.rcMonitor.left) work.left += wakePx;
+                    else if (tr.left >= full.rcMonitor.right - 64 && work.right == full.rcMonitor.right) work.right -= wakePx;
                 }
             }
         }
@@ -1168,7 +1370,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         RemovePropW(hwnd, L"SSM_MoveTick");
         RemovePropW(hwnd, L"SSM_MoveCol");
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
-        RemovePropW(hwnd, L"SSM_Sub8");
+        RemovePropW(hwnd, L"SSM_Sub9");
         UnregisterSubclassedHwnd(hwnd);
         return 0;
     }
@@ -1183,7 +1385,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
     if (uMsg == WM_NCDESTROY) {
         LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
-        RemovePropW(hwnd, L"SSM_Sub8");
+        RemovePropW(hwnd, L"SSM_Sub9");
         UnregisterSubclassedHwnd(hwnd);
         return lr;
     }
@@ -1531,7 +1733,7 @@ static void RefreshMaximizedBounds(HWND hwnd) {
 
 static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
     if (g_shuttingDown || !fnSetWindowSubclass || !hwnd) return;
-    if (GetPropW(hwnd, L"SSM_Sub8")) {
+    if (GetPropW(hwnd, L"SSM_Sub9")) {
         if (refreshNow) RefreshMaximizedBounds(hwnd);
         return;
     }
@@ -1539,7 +1741,7 @@ static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
     if (GetWindowThreadProcessId(hwnd, NULL) != GetCurrentThreadId()) return;
 
     if (fnSetWindowSubclass(hwnd, SubclassProc, kSubclassId, 0)) {
-        SetPropW(hwnd, L"SSM_Sub8", (HANDLE)1);
+        SetPropW(hwnd, L"SSM_Sub9", (HANDLE)1);
         if (IsWindowVisible(hwnd)) {
             SetPropW(hwnd, L"SSM_InitPos", (HANDLE)1);
         }
@@ -1564,7 +1766,7 @@ static void DetachCurrentThreadSubclasses() {
             RemovePropW(h, L"SSM_MoveTick");
             RemovePropW(h, L"SSM_MoveCol");
             fnRemoveWindowSubclass(h, SubclassProc, kSubclassId);
-            RemovePropW(h, L"SSM_Sub8");
+            RemovePropW(h, L"SSM_Sub9");
             g_subHwnds[i] = NULL;
         }
     }
@@ -1591,6 +1793,8 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK CallWndProcHook(int nCode, WPA
                 LoadConfig();
                 if (!g_isExplorer) {
                     EnumWindows(NotifyDisplayChangeEnumProc, (LPARAM)GetCurrentProcessId());
+                } else {
+                    PatchOrRestoreExplorerTaskbarIAT(!(g_cfg.enabled && g_cfg.fastTaskbar));
                 }
             }
             if (cwp->hwnd) RefreshMaximizedBounds(cwp->hwnd);
@@ -1606,8 +1810,18 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK CallWndProcHook(int nCode, WPA
             return CallNextHookEx(NULL, nCode, wParam, lParam);
         }
 
-        if (!g_shuttingDown && cwp->hwnd) {
-            EnsureWindowSubclassed(cwp->hwnd, false);
+        if (!g_shuttingDown) {
+            if (g_isExplorer && g_cfg.enabled && g_cfg.fastTaskbar && g_expTaskbarViewDone == 0) {
+                LONG now = (LONG)GetTickCount();
+                LONG prev = g_lastExpPatchTick;
+                if ((DWORD)(now - prev) > 1500) {
+                    InterlockedExchange(&g_lastExpPatchTick, now);
+                    PatchOrRestoreExplorerTaskbarIAT(false);
+                }
+            }
+            if (cwp->hwnd) {
+                EnsureWindowSubclassed(cwp->hwnd, false);
+            }
         }
     }
     return CallNextHookEx(NULL, nCode, wParam, lParam);
