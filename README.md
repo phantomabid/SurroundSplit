@@ -5,7 +5,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D4)](https://github.com/phantomabid/SurroundSplit)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2ea44f)](LICENSE)
 
-**Spanned Windows Taskbar + Zero-Spill Per-Monitor Maximize, YouTube/`F11` Fullscreen, 100% Native Windows 11 Snap (Zero Custom Drag-Snap), Quarter Tiling & Native Settings Dashboard for NVIDIA Surround on Windows 10 & 11.**
+**Spanned Windows Taskbar + Zero-Spill Per-Monitor Maximize, YouTube/`F11` Fullscreen, Zero-Conflict Native Windows 11 Snap Integration, Instant Zero-Delay Auto-Hide Taskbar, Quarter Tiling & Native Settings Dashboard for NVIDIA Surround on Windows 10 & 11.**
 
 <p align="center">
   <img src="screenshot-dashboard.png" alt="SurroundSplit v2.0.1 Settings & Multi-Monitor Dashboard" width="700">
@@ -30,6 +30,7 @@ NVIDIA Surround combines two, three, or four physical displays into a single GPU
 - **True Single-Monitor `WS_MAXIMIZE` with Zero Flash & Zero Bezel Spill**: Subclasses `WM_GETMINMAXINFO`, `WM_WINDOWPOSCHANGING`, and `WM_NCCALCSIZE` in-process so windows maximize instantaneously onto **one physical monitor** with native `❐` Restore state, top-edge tab clicking, zero `10px` border bleed across seams, and `1px` Auto-Hide Taskbar wake support.
 - **Single-Monitor YouTube Fullscreen & `F11`**: Virtualizes `user32.dll` and `shcore.dll` monitor APIs inside GUI apps (leaving `explorer.exe`'s desktop and taskbar untouched) so YouTube `⛶` and `F11` fill one physical monitor cleanly.
 - **100% Pure Native Windows 11 Snap (Zero Custom Snap Code)**: As of **v2.3.0**, SurroundSplit has **zero custom drag-snap, inner-bezel pause, or preview overlay code**. Windows 11 **Snap Layouts**, **Top Snap Bar**, **Snap Assist**, and **Joint Resize** run 100% natively alongside single-monitor **Top-Edge Maximize**.
+- **Instant Responsive Auto-Hide Taskbar (Zero Delay)**: Eliminates Windows 11's `400 ms` auto-hide edge-hover delay, thumbnail preview delay, and slide-in/out lag via symbol-free `taskbar.dll` / `Taskbar.View.dll` timing clamps (`kTrayUITimerUnhide`, `TrackMouseEvent`, `SetThreadpoolTimer`), reversible OS hover/animation tuning (`taskbar_backup.ini`), a `2 px` maximized wake strip, and an anti-buried `HWND_TOPMOST` Z-order guard.
 - **Auto-Center Bezel-Split Popups**: Automatically detects newly opened apps, installers, and dialogs that spawn straddling a physical monitor seam and glides them onto your cursor's physical monitor on first show.
 - **1×2, 1×3 & 1×4 Surround Grids + Bezel Compensation (`BezelGapPx`)**: Auto-detects dual, triple, and quad Surround layouts and supports NVIDIA Bezel-Corrected resolutions.
 - **Sign-Out Safe Pinned Hook + Zero-Restart Live Upgrades**: Pins hook modules (`GET_MODULE_HANDLE_EX_FLAG_PIN`) with late shutdown ordering (`0x100`) so Windows Sign-Out/Restart never faults, while `state.ini` hot-swaps upgraded DLLs into already-open apps without signing out.
