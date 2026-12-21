@@ -6,12 +6,14 @@
 #include <dwmapi.h>
 #include <wchar.h>
 #include <stdlib.h>
+#include <math.h>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "advapi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 #ifndef MOD_NOREPEAT
@@ -157,6 +159,7 @@ static bool             g_trayAdded         = false;
 static UINT             g_msgTaskbarCreated = 0;
 static UINT             g_msgReload         = 0;
 static UINT             g_msgSnapPreview    = 0;
+static UINT             g_msgSnapCommit     = 0;
 static UINT             g_msgOpenGui        = 0;
 static bool             g_nvBugActive       = false;
 
@@ -246,8 +249,8 @@ static void UpdateTrayIcon() {
     if (!g_hTrayWnd) return;
     if (g_hcfg.trayIcon) {
         wcscpy_s(g_nid.szTip, g_hcfg.enabled
-            ? L"SurroundSplit v2.0.3 (Active - Double-click for Settings)"
-            : L"SurroundSplit v2.0.3 (Paused - Double-click for Settings)");
+            ? L"SurroundSplit v2.1.0 (Active - Double-click for Settings)"
+            : L"SurroundSplit v2.1.0 (Paused - Double-click for Settings)");
         if (!g_trayAdded) {
             g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &g_nid) == TRUE);
         } else {
@@ -597,6 +600,8 @@ static void HandleUniversalSpanToggle() {
     ShowWindow(fg, SW_MAXIMIZE);
 }
 
+static void StartWindowSnapGlide(HWND targetHwnd, const RECT& finalOuterRc, bool dismissPreviewOnEnd);
+
 static void PlaceWindowInVisibleRect(HWND fg, const RECT& visTarget, int snapCode) {
     if (GetWindowLongW(fg, GWL_STYLE) & WS_MAXIMIZE) {
         ShowWindow(fg, SW_RESTORE);
@@ -612,13 +617,13 @@ static void PlaceWindowInVisibleRect(HWND fg, const RECT& visTarget, int snapCod
 
     int padL = 0, padT = 0, padR = 0, padB = 0;
     GetHostExtendedMargins(fg, padL, padT, padR, padB);
-    SetWindowPos(
-        fg, NULL,
+    RECT finalOuter = {
         visTarget.left - padL,
-        visTarget.top - padT,
-        (visTarget.right - visTarget.left) + padL + padR,
-        (visTarget.bottom - visTarget.top) + padT + padB,
-        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        visTarget.top  - padT,
+        visTarget.right + padR,
+        visTarget.bottom + padB
+    };
+    StartWindowSnapGlide(fg, finalOuter, false);
 }
 
 static void ComputeSnapRectForCode(const RECT& cw, int code, RECT& outRc) {
@@ -938,48 +943,301 @@ static void HandleGatherWindowsHotkey() {
     EnumWindows(GatherWindowsEnumProc, (LPARAM)&ctx);
 }
 
-// --- Snap Preview Overlay Window ---
+// --- Native Windows 11 DWM Frosted Acrylic Snap Preview & 120Hz Fluent Spring Animator ---
+struct SSM_ACCENT_POLICY {
+    int   AccentState;
+    DWORD AccentFlags;
+    DWORD GradientColor;
+    DWORD AnimationId;
+};
+struct SSM_WINCOMPATTRDATA {
+    DWORD  Attrib;
+    PVOID  pvData;
+    SIZE_T cbData;
+};
+typedef BOOL (WINAPI *PFN_SetWindowCompositionAttribute)(HWND, SSM_WINCOMPATTRDATA*);
+
+enum PreviewTimerId {
+    TIMER_PREVIEW_WATCHDOG = 1,
+    TIMER_PREVIEW_SPRING   = 2,
+    TIMER_COMMIT_GLIDE     = 3
+};
+
+static bool          g_previewVisible   = false;
+static bool          g_previewClosing   = false;
+static bool          g_previewTopBand   = false;
+static int           g_previewThemeMode = -1; // -1 = uninit, 0 = dark, 1 = light
+static HWND          g_previewDragHwnd  = NULL;
+static RECT          g_previewTargetRc  = { 0, 0, 0, 0 };
+static RECT          g_previewAppliedRc = { 0, 0, 0, 0 };
+static double        g_animL = 0.0, g_animT = 0.0, g_animR = 0.0, g_animB = 0.0;
+static LARGE_INTEGER g_qpcFreq          = { 0 };
+static LARGE_INTEGER g_previewLastQpc   = { 0 };
+
+static HWND          g_glideHwnd        = NULL;
+static RECT          g_glideStartRc     = { 0, 0, 0, 0 };
+static RECT          g_glideEndRc       = { 0, 0, 0, 0 };
+static bool          g_glideHidePreview = false;
+static LARGE_INTEGER g_glideStartQpc    = { 0 };
+
+static UINT GetUiDpiForHwnd(HWND hwnd);
+static int  ScalePx(int px, UINT dpi);
+
+static double GetQpcSecondsElapsed(const LARGE_INTEGER& prev, LARGE_INTEGER& outNow) {
+    if (g_qpcFreq.QuadPart == 0) QueryPerformanceFrequency(&g_qpcFreq);
+    QueryPerformanceCounter(&outNow);
+    if (g_qpcFreq.QuadPart <= 0 || prev.QuadPart <= 0) return 0.008;
+    double dt = (double)(outNow.QuadPart - prev.QuadPart) / (double)g_qpcFreq.QuadPart;
+    if (dt < 0.001) dt = 0.001;
+    if (dt > 0.050) dt = 0.050;
+    return dt;
+}
+
+static bool IsWindowsAppsLightTheme() {
+    DWORD val = 0;
+    DWORD cb  = sizeof(val);
+    HKEY hKey = NULL;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
+        RegQueryValueExW(hKey, L"AppsUseLightTheme", NULL, NULL, (LPBYTE)&val, &cb);
+        RegCloseKey(hKey);
+        return (val != 0);
+    }
+    return false;
+}
+
+static void ApplyWin11AcrylicGlassTheme(HWND hwnd, bool forceRefresh) {
+    if (!hwnd) return;
+    int light = IsWindowsAppsLightTheme() ? 1 : 0;
+    if (!forceRefresh && light == g_previewThemeMode) return;
+    g_previewThemeMode = light;
+
+    BOOL dark = light ? FALSE : TRUE;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+
+    DWORD roundPref = 2; // DWMWCP_ROUND (8 dip Windows 11 corner radius + DWM elevation drop shadow)
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &roundPref, sizeof(roundPref));
+
+    // Subtle 1px Windows 11 specular frosted-glass border rim (no neon cyan)
+    COLORREF glassRim = light ? RGB(198, 204, 214) : RGB(104, 110, 120);
+    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &glassRim, sizeof(glassRim));
+
+    MARGINS glassMargins = { -1, -1, -1, -1 };
+    DwmExtendFrameIntoClientArea(hwnd, &glassMargins);
+
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    PFN_SetWindowCompositionAttribute fnSetComp = hUser
+        ? (PFN_SetWindowCompositionAttribute)GetProcAddress(hUser, "SetWindowCompositionAttribute")
+        : NULL;
+    if (fnSetComp) {
+        // Real-time DWM Gaussian Acrylic frosted glass that stays blurred while inactive (WS_EX_NOACTIVATE)
+        // AABBGGRR tint matching Windows 11 TwinUI Snap Phantom frosted glass
+        SSM_ACCENT_POLICY policy;
+        ZeroMemory(&policy, sizeof(policy));
+        policy.AccentState   = 4; // ACCENT_ENABLE_ACRYLICBLURBEHIND
+        policy.AccentFlags   = 0;
+        policy.GradientColor = light ? 0x36FAF7F4 : 0x302C2A28;
+        policy.AnimationId   = 0;
+
+        SSM_WINCOMPATTRDATA data;
+        data.Attrib = 19; // WCA_ACCENT_POLICY
+        data.pvData = &policy;
+        data.cbData = sizeof(policy);
+        if (!fnSetComp(hwnd, &data)) {
+            policy.AccentState = 3; // ACCENT_ENABLE_BLURBEHIND fallback
+            fnSetComp(hwnd, &data);
+        }
+    }
+}
+
+static HWND ResolveActiveDraggedWindow() {
+    HWND fg = GetForegroundWindow();
+    DWORD tid = fg ? GetWindowThreadProcessId(fg, NULL) : 0;
+    GUITHREADINFO gti;
+    ZeroMemory(&gti, sizeof(gti));
+    gti.cbSize = sizeof(gti);
+    if (GetGUIThreadInfo(tid, &gti)) {
+        if (gti.hwndMoveSize && IsWindow(gti.hwndMoveSize)) {
+            HWND root = GetAncestor(gti.hwndMoveSize, GA_ROOT);
+            return root ? root : gti.hwndMoveSize;
+        }
+        if (gti.hwndCapture && IsWindow(gti.hwndCapture)) {
+            HWND root = GetAncestor(gti.hwndCapture, GA_ROOT);
+            if (root && root != g_hTrayWnd && root != g_hPreviewWnd) return root;
+        }
+    }
+    if (fg && IsWindow(fg)) {
+        HWND root = GetAncestor(fg, GA_ROOT);
+        if (root && root != g_hTrayWnd && root != g_hPreviewWnd) return root;
+    }
+    return NULL;
+}
+
+static bool GetWindowVisibleRect(HWND hwnd, RECT& outRc) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &outRc, sizeof(outRc))) &&
+        outRc.right > outRc.left && outRc.bottom > outRc.top) {
+        return true;
+    }
+    return GetWindowRect(hwnd, &outRc) == TRUE;
+}
+
+static void HidePreviewImmediately() {
+    if (!g_hPreviewWnd) return;
+    KillTimer(g_hPreviewWnd, TIMER_PREVIEW_SPRING);
+    KillTimer(g_hPreviewWnd, TIMER_PREVIEW_WATCHDOG);
+    if (g_previewVisible || IsWindowVisible(g_hPreviewWnd)) {
+        ShowWindow(g_hPreviewWnd, SW_HIDE);
+    }
+    g_previewVisible = false;
+    g_previewClosing = false;
+    ZeroMemory(&g_previewTargetRc, sizeof(g_previewTargetRc));
+    ZeroMemory(&g_previewAppliedRc, sizeof(g_previewAppliedRc));
+}
+
+static void ApplyPreviewWindowBounds(const RECT& rc, bool showNow) {
+    if (!g_hPreviewWnd) return;
+    int w = MaxL(24, rc.right - rc.left);
+    int h = MaxL(24, rc.bottom - rc.top);
+    RECT nextApplied = { rc.left, rc.top, rc.left + w, rc.top + h };
+
+    HWND insertAfter = HWND_TOPMOST;
+    if (g_previewDragHwnd && IsWindow(g_previewDragHwnd) && g_previewDragHwnd != g_hPreviewWnd) {
+        bool dragIsTop = ((GetWindowLongW(g_previewDragHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0);
+        if (dragIsTop != g_previewTopBand) {
+            SetWindowPos(g_hPreviewWnd, dragIsTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            g_previewTopBand = dragIsTop;
+        }
+        // Z-order immediately BEHIND the dragged window, identical to Windows 11's native TwinUI Phantom glass
+        insertAfter = g_previewDragHwnd;
+    }
+
+    if (!showNow && EqualRect(&nextApplied, &g_previewAppliedRc)) return;
+    g_previewAppliedRc = nextApplied;
+
+    UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if (showNow) flags |= SWP_SHOWWINDOW;
+    SetWindowPos(g_hPreviewWnd, insertAfter, nextApplied.left, nextApplied.top, w, h, flags);
+}
+
+static void StepPreviewSpringAnimation() {
+    if (!g_hPreviewWnd || !g_previewVisible) return;
+
+    if (g_previewClosing && g_previewDragHwnd && IsWindow(g_previewDragHwnd)) {
+        RECT dragVis;
+        if (GetWindowVisibleRect(g_previewDragHwnd, dragVis)) {
+            int shrink = 18;
+            if ((dragVis.right - dragVis.left) > shrink * 3 && (dragVis.bottom - dragVis.top) > shrink * 3) {
+                InflateRect(&dragVis, -shrink, -shrink);
+            }
+            g_previewTargetRc = dragVis;
+        }
+    }
+
+    LARGE_INTEGER nowQpc;
+    double dt = GetQpcSecondsElapsed(g_previewLastQpc, nowQpc);
+    g_previewLastQpc = nowQpc;
+
+    // Fluent fast-out, slow-in critically-damped exponential spring (~160ms entrance/morph, ~105ms retract)
+    double rate = g_previewClosing ? 36.0 : 25.0;
+    double k = 1.0 - exp(-rate * dt);
+
+    g_animL += ((double)g_previewTargetRc.left   - g_animL) * k;
+    g_animT += ((double)g_previewTargetRc.top    - g_animT) * k;
+    g_animR += ((double)g_previewTargetRc.right  - g_animR) * k;
+    g_animB += ((double)g_previewTargetRc.bottom - g_animB) * k;
+
+    bool converged =
+        fabs((double)g_previewTargetRc.left   - g_animL) < 0.8 &&
+        fabs((double)g_previewTargetRc.top    - g_animT) < 0.8 &&
+        fabs((double)g_previewTargetRc.right  - g_animR) < 0.8 &&
+        fabs((double)g_previewTargetRc.bottom - g_animB) < 0.8;
+
+    if (converged) {
+        g_animL = (double)g_previewTargetRc.left;
+        g_animT = (double)g_previewTargetRc.top;
+        g_animR = (double)g_previewTargetRc.right;
+        g_animB = (double)g_previewTargetRc.bottom;
+        if (g_previewClosing) {
+            HidePreviewImmediately();
+            return;
+        }
+        ApplyPreviewWindowBounds(g_previewTargetRc, false);
+        KillTimer(g_hPreviewWnd, TIMER_PREVIEW_SPRING);
+        return;
+    }
+
+    RECT curRc = {
+        (LONG)(g_animL + (g_animL >= 0.0 ? 0.5 : -0.5)),
+        (LONG)(g_animT + (g_animT >= 0.0 ? 0.5 : -0.5)),
+        (LONG)(g_animR + (g_animR >= 0.0 ? 0.5 : -0.5)),
+        (LONG)(g_animB + (g_animB >= 0.0 ? 0.5 : -0.5))
+    };
+    ApplyPreviewWindowBounds(curRc, false);
+}
+
 static LRESULT CALLBACK PreviewWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (uMsg == WM_NCHITTEST) {
+        return HTTRANSPARENT;
+    }
+    if (uMsg == WM_MOUSEACTIVATE) {
+        return MA_NOACTIVATEANDEAT;
+    }
     if (uMsg == WM_ERASEBKGND) {
         HDC hdc = (HDC)wParam;
         RECT rc;
         GetClientRect(hwnd, &rc);
-        HBRUSH br = CreateSolidBrush(RGB(14, 98, 148));
-        FillRect(hdc, &rc, br);
-        DeleteObject(br);
+        // Pure 0x00000000 alpha-zero surface so DWM composites Desktop Acrylic blur across the entire client rect
+        FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
         return 1;
     }
-    if (uMsg == WM_TIMER && wParam == 1) {
-        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
-            KillTimer(hwnd, 1);
-            ShowWindow(hwnd, SW_HIDE);
-        }
+    if (uMsg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        FillRect(hdc, &ps.rcPaint, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        EndPaint(hwnd, &ps);
         return 0;
+    }
+    if (uMsg == WM_TIMER) {
+        if (wParam == TIMER_PREVIEW_SPRING) {
+            if (g_glideHwnd == NULL && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+                HidePreviewImmediately();
+                return 0;
+            }
+            StepPreviewSpringAnimation();
+            return 0;
+        }
+        if (wParam == TIMER_PREVIEW_WATCHDOG) {
+            if (g_glideHwnd == NULL && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+                HidePreviewImmediately();
+            }
+            return 0;
+        }
     }
     return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 }
 
 static void EnsurePreviewWindow(HINSTANCE hInst) {
     if (g_hPreviewWnd) return;
+    if (g_qpcFreq.QuadPart == 0) QueryPerformanceFrequency(&g_qpcFreq);
+
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize        = sizeof(wc);
     wc.lpfnWndProc   = PreviewWndProc;
     wc.hInstance     = hInst;
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
     wc.lpszClassName = L"SurroundSplitSnapPreview";
     RegisterClassExW(&wc);
 
     g_hPreviewWnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         L"SurroundSplitSnapPreview", L"",
         WS_POPUP,
         0, 0, 0, 0, NULL, NULL, hInst, NULL);
     if (g_hPreviewWnd) {
-        SetLayeredWindowAttributes(g_hPreviewWnd, 0, 96, LWA_ALPHA);
-        DWORD roundPref = 2; // DWMWCP_ROUND
-        COLORREF accent = RGB(0, 198, 255);
-        DwmSetWindowAttribute(g_hPreviewWnd, DWMWA_WINDOW_CORNER_PREFERENCE, &roundPref, sizeof(roundPref));
-        DwmSetWindowAttribute(g_hPreviewWnd, DWMWA_BORDER_COLOR, &accent, sizeof(accent));
+        g_previewTopBand = false;
+        ApplyWin11AcrylicGlassTheme(g_hPreviewWnd, true);
     }
 }
 
@@ -988,19 +1246,142 @@ static void UpdateSnapPreviewOverlay(WPARAM wParam, LPARAM lParam) {
     int w = (int)(short)LOWORD(lParam);
     int h = (int)(short)HIWORD(lParam);
     if (w <= 0 || h <= 0) {
-        KillTimer(g_hPreviewWnd, 1);
-        ShowWindow(g_hPreviewWnd, SW_HIDE);
+        if (!g_previewVisible) return;
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+            HidePreviewImmediately();
+            return;
+        }
+        // Cursor pulled out of snap zone while still dragging: retract smoothly behind dragged window
+        g_previewClosing = true;
+        QueryPerformanceCounter(&g_previewLastQpc);
+        SetTimer(g_hPreviewWnd, TIMER_PREVIEW_SPRING, 8, NULL);
         return;
     }
+
     int x = (int)(short)LOWORD(wParam);
     int y = (int)(short)HIWORD(wParam);
-    const int inset = 7;
-    SetWindowPos(
-        g_hPreviewWnd, HWND_TOPMOST,
-        x + inset, y + inset,
-        MaxL(32, w - inset * 2), MaxL(32, h - inset * 2),
-        SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    SetTimer(g_hPreviewWnd, 1, 120, NULL);
+    HWND dragHwnd = ResolveActiveDraggedWindow();
+    if (dragHwnd) g_previewDragHwnd = dragHwnd;
+
+    UINT dpi = GetUiDpiForHwnd(g_previewDragHwnd ? g_previewDragHwnd : g_hPreviewWnd);
+    int inset = ScalePx(8, dpi); // Exact Windows 11 8-dip floating snap preview margin
+    RECT target = {
+        x + inset,
+        y + inset,
+        x + inset + MaxL(32, w - inset * 2),
+        y + inset + MaxL(32, h - inset * 2)
+    };
+
+    if (!g_previewVisible) {
+        ApplyWin11AcrylicGlassTheme(g_hPreviewWnd, false);
+        RECT seedRc = target;
+        if (g_previewDragHwnd && GetWindowVisibleRect(g_previewDragHwnd, seedRc)) {
+            int seedInset = ScalePx(10, dpi);
+            if ((seedRc.right - seedRc.left) > seedInset * 3 && (seedRc.bottom - seedRc.top) > seedInset * 3) {
+                InflateRect(&seedRc, -seedInset, -seedInset);
+            }
+        } else {
+            int cx = (target.left + target.right) / 2;
+            int cy = (target.top + target.bottom) / 2;
+            int sw = (target.right - target.left) * 3 / 5;
+            int sh = (target.bottom - target.top) * 3 / 5;
+            seedRc.left = cx - sw / 2; seedRc.right  = cx + sw / 2;
+            seedRc.top  = cy - sh / 2; seedRc.bottom = cy + sh / 2;
+        }
+        g_animL = (double)seedRc.left;
+        g_animT = (double)seedRc.top;
+        g_animR = (double)seedRc.right;
+        g_animB = (double)seedRc.bottom;
+        g_previewTargetRc = target;
+        g_previewClosing  = false;
+        g_previewVisible  = true;
+        ApplyPreviewWindowBounds(seedRc, true);
+        QueryPerformanceCounter(&g_previewLastQpc);
+        SetTimer(g_hPreviewWnd, TIMER_PREVIEW_SPRING, 8, NULL);
+        SetTimer(g_hPreviewWnd, TIMER_PREVIEW_WATCHDOG, 120, NULL);
+    } else {
+        g_previewClosing  = false;
+        if (!EqualRect(&target, &g_previewTargetRc)) {
+            g_previewTargetRc = target;
+            QueryPerformanceCounter(&g_previewLastQpc);
+            SetTimer(g_hPreviewWnd, TIMER_PREVIEW_SPRING, 8, NULL);
+        }
+        SetTimer(g_hPreviewWnd, TIMER_PREVIEW_WATCHDOG, 120, NULL);
+    }
+}
+
+static void StartWindowSnapGlide(HWND targetHwnd, const RECT& finalOuterRc, bool dismissPreviewOnEnd) {
+    if (!targetHwnd || !IsWindow(targetHwnd)) {
+        if (dismissPreviewOnEnd) HidePreviewImmediately();
+        return;
+    }
+    RECT startRc;
+    if (!g_hTrayWnd || !GetWindowRect(targetHwnd, &startRc) || EqualRect(&startRc, &finalOuterRc)) {
+        SetWindowPos(targetHwnd, NULL, finalOuterRc.left, finalOuterRc.top,
+                     finalOuterRc.right - finalOuterRc.left, finalOuterRc.bottom - finalOuterRc.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        if (dismissPreviewOnEnd) HidePreviewImmediately();
+        return;
+    }
+    if (g_qpcFreq.QuadPart == 0) QueryPerformanceFrequency(&g_qpcFreq);
+    g_glideHwnd        = targetHwnd;
+    g_glideStartRc     = startRc;
+    g_glideEndRc       = finalOuterRc;
+    g_glideHidePreview = dismissPreviewOnEnd;
+    QueryPerformanceCounter(&g_glideStartQpc);
+    SetTimer(g_hTrayWnd, TIMER_COMMIT_GLIDE, 8, NULL);
+}
+
+static void StepWindowSnapGlide() {
+    if (!g_glideHwnd || !IsWindow(g_glideHwnd)) {
+        if (g_hTrayWnd) KillTimer(g_hTrayWnd, TIMER_COMMIT_GLIDE);
+        g_glideHwnd = NULL;
+        if (g_glideHidePreview) HidePreviewImmediately();
+        return;
+    }
+    LARGE_INTEGER nowQpc;
+    QueryPerformanceCounter(&nowQpc);
+    double elapsedMs = (g_qpcFreq.QuadPart > 0)
+        ? ((double)(nowQpc.QuadPart - g_glideStartQpc.QuadPart) * 1000.0 / (double)g_qpcFreq.QuadPart)
+        : 120.0;
+    double t = elapsedMs / 118.0; // 118ms Windows 11 Fluent fast-out, slow-in snap commit glide
+    if (t >= 1.0) {
+        if (g_hTrayWnd) KillTimer(g_hTrayWnd, TIMER_COMMIT_GLIDE);
+        HWND doneHwnd = g_glideHwnd;
+        bool hidePrev = g_glideHidePreview;
+        g_glideHwnd = NULL;
+        SetWindowPos(doneHwnd, NULL, g_glideEndRc.left, g_glideEndRc.top,
+                     g_glideEndRc.right - g_glideEndRc.left, g_glideEndRc.bottom - g_glideEndRc.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        if (hidePrev) HidePreviewImmediately();
+        return;
+    }
+    double inv = 1.0 - t;
+    double e   = 1.0 - inv * inv * inv; // Cubic-out easing
+    int curL = g_glideStartRc.left   + (int)(((double)(g_glideEndRc.left   - g_glideStartRc.left))   * e + 0.5);
+    int curT = g_glideStartRc.top    + (int)(((double)(g_glideEndRc.top    - g_glideStartRc.top))    * e + 0.5);
+    int curR = g_glideStartRc.right  + (int)(((double)(g_glideEndRc.right  - g_glideStartRc.right))  * e + 0.5);
+    int curB = g_glideStartRc.bottom + (int)(((double)(g_glideEndRc.bottom - g_glideStartRc.bottom)) * e + 0.5);
+    SetWindowPos(g_glideHwnd, NULL, curL, curT, MaxL(64, curR - curL), MaxL(64, curB - curT),
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+}
+
+static void HandleSnapCommitMessage(WPARAM wParam, LPARAM lParam) {
+    int outX = (int)(short)LOWORD(wParam);
+    int outY = (int)(short)HIWORD(wParam);
+    int outW = (int)(short)LOWORD(lParam);
+    int outH = (int)(short)HIWORD(lParam);
+    HWND target = (g_previewDragHwnd && IsWindow(g_previewDragHwnd)) ? g_previewDragHwnd : NULL;
+    if (!target) {
+        HWND fg = GetForegroundWindow();
+        if (fg) target = GetAncestor(fg, GA_ROOT);
+    }
+    if (!target || outW <= 0 || outH <= 0) {
+        HidePreviewImmediately();
+        return;
+    }
+    RECT finalOuter = { outX, outY, outX + outW, outY + outH };
+    StartWindowSnapGlide(target, finalOuter, true);
 }
 
 // --- Native Win32 Settings Dashboard & Live Monitor Map ---
@@ -1095,7 +1476,7 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box, UINT dpi) {
     HGDIOBJ oldFont = SelectObject(hdc, g_hFontBold);
     SetTextColor(hdc, RGB(240, 246, 255));
     RECT titleRc = { box.left + ScalePx(22, dpi), box.top + ScalePx(12, dpi), box.right - ScalePx(290, dpi), box.top + ScalePx(36, dpi) };
-    DrawTextW(hdc, L"SurroundSplit v2.0.3 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(hdc, L"SurroundSplit v2.1.0 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     bool nvBugActive = g_nvBugActive;
     RECT pillRc = { box.right - ScalePx(276, dpi), box.top + ScalePx(11, dpi), box.right - ScalePx(22, dpi), box.top + ScalePx(35, dpi) };
@@ -1345,7 +1726,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         AddChildCtrl(hwnd, L"BUTTON", L"Single-Monitor Fullscreen && F11 (YouTube, browsers && apps)",           BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_SPLITFS);
         AddChildCtrl(hwnd, L"BUTTON", L"Zero-Spill Seamless Borders (Eliminate 10px bezel overhang)",            BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_ZEROSPILL);
         AddChildCtrl(hwnd, L"BUTTON", L"Auto-Center Popups && New Apps Spawning Across Bezel Seams",             BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_BEZELSPAWN);
-        AddChildCtrl(hwnd, L"BUTTON", L"Live Aero-Snap Preview && Mouse Drag-Snap at Inner Bezels",              BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_DRAGSNAP);
+        AddChildCtrl(hwnd, L"BUTTON", L"Native Windows 11 Frosted Acrylic Snap Preview && Animations",              BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_DRAGSNAP);
         AddChildCtrl(hwnd, L"BUTTON", L"Monitor Hop && Power Hotkeys (Ctrl+Alt+L/R, Win+Alt+S/C/T/Home)",        BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_MOVEKEYS);
         AddChildCtrl(hwnd, L"BUTTON", L"Per-Monitor Half && Quarter Tiling Hotkeys (Ctrl+Alt+Up/Dn && +Shift)",  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_SNAPKEYS);
         AddChildCtrl(hwnd, L"BUTTON", L"Show SurroundSplit Icon in System Tray",                                 BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_TRAYICON);
@@ -1470,7 +1851,7 @@ static void OpenSettingsWindow() {
 
         g_hSettingsWnd = CreateWindowExW(
             0, L"SurroundSplitSettingsWnd",
-            L"SurroundSplit v2.0.3 \u2014 Settings & Multi-Monitor Dashboard",
+            L"SurroundSplit v2.1.0 \u2014 Settings & Multi-Monitor Dashboard",
             style, startX, startY, winW, winH,
             NULL, NULL, hInst, NULL);
     }
@@ -1540,6 +1921,14 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
     }
     if (g_msgSnapPreview != 0 && uMsg == g_msgSnapPreview) {
         UpdateSnapPreviewOverlay(wParam, lParam);
+        return 0;
+    }
+    if (g_msgSnapCommit != 0 && uMsg == g_msgSnapCommit) {
+        HandleSnapCommitMessage(wParam, lParam);
+        return 0;
+    }
+    if (uMsg == WM_TIMER && wParam == TIMER_COMMIT_GLIDE) {
+        StepWindowSnapGlide();
         return 0;
     }
     if (g_msgOpenGui != 0 && uMsg == g_msgOpenGui) {
@@ -1718,6 +2107,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     wcscat_s(g_iniPath, L"config.ini");
     g_msgReload         = RegisterWindowMessageW(L"SurroundSplit_ReloadMsg");
     g_msgSnapPreview    = RegisterWindowMessageW(L"SurroundSplit_SnapPreviewMsg");
+    g_msgSnapCommit     = RegisterWindowMessageW(L"SurroundSplit_SnapCommitMsg");
     g_msgOpenGui        = msgOpenGui;
     g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
@@ -1734,6 +2124,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     g_hTrayWnd = CreateWindowExW(0, L"SurroundSplitTrayWnd", L"SurroundSplit", 0, 0, 0, 0, 0, NULL, NULL, hInst, NULL);
     AllowUipiMessage(g_hTrayWnd, g_msgSnapPreview);
+    AllowUipiMessage(g_hTrayWnd, g_msgSnapCommit);
     AllowUipiMessage(g_hTrayWnd, g_msgOpenGui);
     EnsurePreviewWindow(hInst);
 
