@@ -42,7 +42,7 @@ static const HMONITOR HMON_VIRTUAL_FULL = (HMONITOR)(ULONG_PTR)0x7FFE5350;
 static const HMONITOR HMON_VIRTUAL_COL1 = (HMONITOR)(ULONG_PTR)0x7FFE5353;
 static const HMONITOR HMON_VIRTUAL_COL2 = (HMONITOR)(ULONG_PTR)0x7FFE5354;
 static const HMONITOR HMON_VIRTUAL_COL3 = (HMONITOR)(ULONG_PTR)0x7FFE5355;
-static const UINT_PTR kSubclassId       = 0x53534D24;
+static const UINT_PTR kSubclassId       = 0x53534D25;
 static const COLORREF kPinnedBorderRgb  = RGB(0, 188, 242);
 
 static LONG MinL(LONG a, LONG b) { return (a < b) ? a : b; }
@@ -57,11 +57,11 @@ struct SplitConfig {
     bool splitFullscreen;
     bool zeroSpillBorders;
     bool autoFixBezelSpawns;
-    bool seamDragSnap;
+    int  seamDragSnap;       // 0 = Off (Native Win11 only), 1 = Per-Monitor + Inner Bezels, 2 = Inner Bezel Only
     int  spanModifier;       // 0 = None, 1 = Shift, 2 = Ctrl, 3 = Alt
 };
 
-static SplitConfig g_cfg = { true, 0, 3000, 0, true, true, true, true, true, 1 };
+static SplitConfig g_cfg = { true, 0, 3000, 0, true, true, true, true, 1, 1 };
 static wchar_t     g_iniPath[MAX_PATH]     = { 0 };
 static wchar_t     g_exeBaseName[MAX_PATH] = { 0 };
 static bool        g_userExcluded          = false;
@@ -174,7 +174,8 @@ static void LoadConfig() {
     g_cfg.splitFullscreen    = GetPrivateProfileIntW(L"General", L"SplitFullscreen", 1, g_iniPath) != 0;
     g_cfg.zeroSpillBorders   = GetPrivateProfileIntW(L"General", L"ZeroSpillBorders", 1, g_iniPath) != 0;
     g_cfg.autoFixBezelSpawns = GetPrivateProfileIntW(L"General", L"AutoFixBezelSpawns", 1, g_iniPath) != 0;
-    g_cfg.seamDragSnap       = GetPrivateProfileIntW(L"General", L"SeamDragSnap", 1, g_iniPath) != 0;
+    g_cfg.seamDragSnap       = GetPrivateProfileIntW(L"General", L"SeamDragSnap", 1, g_iniPath);
+    if (g_cfg.seamDragSnap < 0 || g_cfg.seamDragSnap > 2) g_cfg.seamDragSnap = 1;
     g_cfg.spanModifier       = GetPrivateProfileIntW(L"General", L"SpanModifier", 1, g_iniPath);
 
     wchar_t excl[1024];
@@ -1095,8 +1096,17 @@ static void PostSnapPreviewRect(const RECT* prc) {
     }
 }
 
+static bool IsOsWindowArrangingEnabled() {
+    BOOL arranging = TRUE;
+    if (SystemParametersInfoW(0x0082 /* SPI_GETWINARRANGING */, 0, &arranging, 0)) {
+        return arranging != FALSE;
+    }
+    return true;
+}
+
 static bool ComputeDragSnapZone(HWND hwnd, const MONITORINFOEXW& full, int cols, POINT pt, RECT& outZone, bool& outMaximize, int& outCol) {
     outMaximize = false;
+    if (g_cfg.seamDragSnap <= 0 || !IsOsWindowArrangingEnabled()) return false;
     if (pt.x < full.rcMonitor.left || pt.x >= full.rcMonitor.right ||
         pt.y < full.rcMonitor.top  || pt.y >= full.rcMonitor.bottom) {
         return false;
@@ -1120,19 +1130,35 @@ static bool ComputeDragSnapZone(HWND hwnd, const MONITORINFOEXW& full, int cols,
     if (dpi < 96) dpi = 96;
     LONG halfW = workW / 2;
     LONG halfH = workH / 2;
-    const LONG kEdgePx     = MulDiv(15, (int)dpi, 96);
-    const LONG kTopPx      = MulDiv(9,  (int)dpi, 96);
+    const LONG kEdgePx     = MulDiv(14, (int)dpi, 96);
+    const LONG kTopPx      = MulDiv(8,  (int)dpi, 96);
     const LONG kCornerSpan = MulDiv(48, (int)dpi, 96);
 
-    bool atLeft   = (pt.x >= split.rcMonitor.left && pt.x <= workL + kEdgePx);
-    bool atRight  = (pt.x <= split.rcMonitor.right && pt.x >= workR - kEdgePx);
-    bool atTop    = (pt.y >= split.rcMonitor.top && pt.y <= workT + kTopPx);
-    bool atBottom = (pt.y <= split.rcMonitor.bottom && pt.y >= workB - kEdgePx);
+    bool isInnerLeftSeam  = (col > 0);
+    bool isInnerRightSeam = (col < cols - 1);
+    bool innerOnly        = (g_cfg.seamDragSnap == 2);
 
-    bool inTopCorner    = (pt.y >= split.rcMonitor.top && pt.y <= workT + kCornerSpan);
+    // Yield top-center band of the Surround desktop to Windows 11's native Top Snap Layouts Bar
+    LONG surCenter = (full.rcMonitor.left + full.rcMonitor.right) / 2;
+    LONG nativeSnapBarHalfW = MulDiv(220, (int)dpi, 96);
+    bool inNativeTopSnapBar = (pt.y <= full.rcMonitor.top + MulDiv(20, (int)dpi, 96)) &&
+                              (labs(pt.x - surCenter) <= nativeSnapBarHalfW);
+    if (inNativeTopSnapBar) return false;
+
+    bool atLeft   = (!innerOnly || isInnerLeftSeam)  && (pt.x >= split.rcMonitor.left  && pt.x <= workL + kEdgePx);
+    bool atRight  = (!innerOnly || isInnerRightSeam) && (pt.x <= split.rcMonitor.right && pt.x >= workR - kEdgePx);
+    bool atTop    = (!innerOnly) && (pt.y >= split.rcMonitor.top    && pt.y <= workT + kTopPx);
+    bool atBottom = (!innerOnly) && (pt.y <= split.rcMonitor.bottom && pt.y >= workB - kEdgePx);
+
+    // In Inner-Bezel-Only mode (Mode 2), keep top 32 dip clear so Windows 11's native Top Snap Bar & Top Maximize work untouched
+    if (innerOnly && pt.y <= full.rcMonitor.top + MulDiv(32, (int)dpi, 96)) {
+        return false;
+    }
+
+    bool inTopCorner    = (pt.y >= split.rcMonitor.top && pt.y <= workT + MulDiv(64, (int)dpi, 96));
     bool inBottomCorner = (pt.y <= split.rcMonitor.bottom && pt.y >= workB - kCornerSpan);
-    bool inLeftCorner   = (pt.x >= split.rcMonitor.left && pt.x <= workL + kCornerSpan);
-    bool inRightCorner  = (pt.x <= split.rcMonitor.right && pt.x >= workR - kCornerSpan);
+    bool inLeftCorner   = (!innerOnly || isInnerLeftSeam)  && (pt.x >= split.rcMonitor.left  && pt.x <= workL + kCornerSpan);
+    bool inRightCorner  = (!innerOnly || isInnerRightSeam) && (pt.x <= split.rcMonitor.right && pt.x >= workR - kCornerSpan);
 
     if ((atLeft && inTopCorner) || (atTop && inLeftCorner)) {
         RECT r = { workL, workT, workL + halfW, workT + halfH };
@@ -1275,7 +1301,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         RemovePropW(hwnd, L"SSM_SpanMaxTick");
         RemovePropW(hwnd, L"SSM_InSpanMMI");
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
-        RemovePropW(hwnd, L"SSM_Sub5");
+        RemovePropW(hwnd, L"SSM_Sub6");
         UnregisterSubclassedHwnd(hwnd);
         return 0;
     }
@@ -1291,7 +1317,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         PostSnapPreviewRect(NULL);
         LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
         if (fnRemoveWindowSubclass) fnRemoveWindowSubclass(hwnd, SubclassProc, uIdSubclass);
-        RemovePropW(hwnd, L"SSM_Sub5");
+        RemovePropW(hwnd, L"SSM_Sub6");
         UnregisterSubclassedHwnd(hwnd);
         return lr;
     }
@@ -1373,7 +1399,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             }
         }
 
-        if (!g_shuttingDown && g_cfg.enabled && !g_userExcluded && g_cfg.seamDragSnap &&
+        if (!g_shuttingDown && g_cfg.enabled && !g_userExcluded && (g_cfg.seamDragSnap > 0) &&
             !IsSpanModifierPressed() && (GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME)) {
             HMONITOR hMon = Real_MonitorFromWindow ? Real_MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
             MONITORINFOEXW full;
@@ -1401,7 +1427,7 @@ static LRESULT CALLBACK SubclassProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         RemovePropW(hwnd, L"SSM_MoveInitPt");
 
         LRESULT lr = fnDefSubclassProc ? fnDefSubclassProc(hwnd, uMsg, wParam, lParam) : 0;
-        if (wasMoved && !g_shuttingDown && g_cfg.enabled && !g_userExcluded && g_cfg.seamDragSnap &&
+        if (wasMoved && !g_shuttingDown && g_cfg.enabled && !g_userExcluded && (g_cfg.seamDragSnap > 0) &&
             !IsSpanModifierPressed() && (GetWindowLongW(hwnd, GWL_STYLE) & WS_THICKFRAME) &&
             !(GetWindowLongW(hwnd, GWL_STYLE) & WS_MAXIMIZE)) {
             HMONITOR hMon = Real_MonitorFromWindow ? Real_MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : NULL;
@@ -1758,7 +1784,7 @@ static void RefreshMaximizedBounds(HWND hwnd) {
 
 static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
     if (g_shuttingDown || !fnSetWindowSubclass || !hwnd) return;
-    if (GetPropW(hwnd, L"SSM_Sub5")) {
+    if (GetPropW(hwnd, L"SSM_Sub6")) {
         if (refreshNow) RefreshMaximizedBounds(hwnd);
         return;
     }
@@ -1766,7 +1792,7 @@ static void EnsureWindowSubclassed(HWND hwnd, bool refreshNow) {
     if (GetWindowThreadProcessId(hwnd, NULL) != GetCurrentThreadId()) return;
 
     if (fnSetWindowSubclass(hwnd, SubclassProc, kSubclassId, 0)) {
-        SetPropW(hwnd, L"SSM_Sub5", (HANDLE)1);
+        SetPropW(hwnd, L"SSM_Sub6", (HANDLE)1);
         if (IsWindowVisible(hwnd)) {
             SetPropW(hwnd, L"SSM_InitPos", (HANDLE)1);
         }
@@ -1789,7 +1815,7 @@ static void DetachCurrentThreadSubclasses() {
             RemovePropW(h, L"SSM_SpanMaxTick");
             RemovePropW(h, L"SSM_InSpanMMI");
             fnRemoveWindowSubclass(h, SubclassProc, kSubclassId);
-            RemovePropW(h, L"SSM_Sub5");
+            RemovePropW(h, L"SSM_Sub6");
             g_subHwnds[i] = NULL;
         }
     }
