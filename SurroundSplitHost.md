@@ -1077,15 +1077,13 @@ static void SaveSettingsFromControls() {
 }
 
 static void LaunchFixNvSmartMax() {
-    wchar_t ps1[MAX_PATH];
-    wcscpy_s(ps1, g_dirPath);
-    wcscat_s(ps1, L"SurroundSplit.ps1");
-    if (GetFileAttributesW(ps1) != INVALID_FILE_ATTRIBUTES) {
-        wchar_t args[MAX_PATH + 96];
-        wcscpy_s(args, L"-NoProfile -ExecutionPolicy Bypass -File \"");
-        wcscat_s(args, ps1);
-        wcscat_s(args, L"\" -Action DisableNvSmartMax");
-        ShellExecuteW(NULL, L"runas", L"powershell.exe", args, g_dirPath, SW_SHOWNORMAL);
+    wchar_t bat[MAX_PATH];
+    wcscpy_s(bat, g_dirPath);
+    wcscat_s(bat, L"Install.bat");
+    if (GetFileAttributesW(bat) != INVALID_FILE_ATTRIBUTES) {
+        ShellExecuteW(NULL, L"runas", bat, NULL, g_dirPath, SW_SHOWNORMAL);
+    } else {
+        ShellExecuteW(NULL, L"open", g_dirPath, NULL, NULL, SW_SHOWNORMAL);
     }
 }
 
