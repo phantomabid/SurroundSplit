@@ -88,7 +88,7 @@ enum TrayMenuId {
     IDM_HIDE_TRAY        = 1033,
     IDM_GATHER_WINDOWS   = 1034,
     IDM_PIN_TOPMOST = 1035,
-    IDM_TBANIM_INSTANT = 1040, IDM_TBANIM_ULTRA = 1041, IDM_TBANIM_FAST = 1042, IDM_TBANIM_CRISP = 1043,
+    IDM_TBANIM_INSTANT = 1040, IDM_TBANIM_ULTRA = 1041, IDM_TBANIM_FAST = 1042, IDM_TBANIM_CRISP = 1043, IDM_TBANIM_SMOOTH = 1044,
     IDM_EXIT             = 1099
 };
 
@@ -167,7 +167,7 @@ enum HostTimerId {
     TIMER_TASKBAR_WAKE = 1
 };
 
-static HostConfig       g_hcfg = { true, 0, 3000, 0, true, true, true, true, true, 35, 1, MOD_SHIFT, VK_F11, true, true, true, true, {0} };
+static HostConfig       g_hcfg = { true, 0, 3000, 0, true, true, true, true, true, 95, 1, MOD_SHIFT, VK_F11, true, true, true, true, {0} };
 static wchar_t          g_dirPath[MAX_PATH]       = { 0 };
 static wchar_t          g_iniPath[MAX_PATH]       = { 0 };
 static wchar_t          g_backupIniPath[MAX_PATH] = { 0 };
@@ -222,7 +222,7 @@ static void LoadHostConfig() {
     g_hcfg.zeroSpillBorders    = GetPrivateProfileIntW(L"General", L"ZeroSpillBorders", 1, g_iniPath) != 0;
     g_hcfg.autoFixBezelSpawns  = GetPrivateProfileIntW(L"General", L"AutoFixBezelSpawns", 1, g_iniPath) != 0;
     g_hcfg.fastTaskbar = GetPrivateProfileIntW(L"General", L"FastTaskbar", 1, g_iniPath) != 0;
-    g_hcfg.taskbarAnimMs = GetPrivateProfileIntW(L"General", L"TaskbarAnimMs", 35, g_iniPath);
+    g_hcfg.taskbarAnimMs = GetPrivateProfileIntW(L"General", L"TaskbarAnimMs", 95, g_iniPath);
     if (g_hcfg.taskbarAnimMs < 0) g_hcfg.taskbarAnimMs = 0;
     if (g_hcfg.taskbarAnimMs > 500) g_hcfg.taskbarAnimMs = 500;
     g_hcfg.spanModifier        = GetPrivateProfileIntW(L"General", L"SpanModifier", 1, g_iniPath);
@@ -273,8 +273,8 @@ static void UpdateTrayIcon() {
     if (!g_hTrayWnd) return;
     if (g_hcfg.trayIcon) {
         wcscpy_s(g_nid.szTip, g_hcfg.enabled
-            ? L"SurroundSplit v2.4.2 (Active - Double-click for Settings)"
-            : L"SurroundSplit v2.4.2 (Paused - Double-click for Settings)");
+            ? L"SurroundSplit v2.4.3 (Active - Double-click for Settings)"
+            : L"SurroundSplit v2.4.3 (Paused - Double-click for Settings)");
         if (!g_trayAdded) {
             g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &g_nid) == TRUE);
         } else {
@@ -969,6 +969,16 @@ static void WriteBackupInt(const wchar_t* key, int val) {
 
 static void BroadcastTraySettingsChange() {
     DWORD_PTR res = 0;
+    HWND hTray = FindWindowW(L"Shell_TrayWnd", NULL);
+    if (hTray) {
+        SendMessageTimeoutW(hTray, WM_SETTINGCHANGE, 0, (LPARAM)L"TraySettings",
+                            SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 150, &res);
+    }
+    HWND hSec = NULL;
+    while ((hSec = FindWindowExW(NULL, hSec, L"Shell_SecondaryTrayWnd", NULL)) != NULL) {
+        SendMessageTimeoutW(hSec, WM_SETTINGCHANGE, 0, (LPARAM)L"TraySettings",
+                            SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 100, &res);
+    }
     SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"TraySettings",
                         SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 80, &res);
 }
@@ -1014,12 +1024,13 @@ static void ApplyOrRestoreOsTaskbarDelays(bool wantFast) {
             changed = true;
         }
 
+        DWORD wantAnimReg = (g_hcfg.taskbarAnimMs <= 1) ? 0u : 1u;
         HKEY hKey = NULL;
         if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
                             0, NULL, 0, KEY_READ | KEY_WRITE, NULL, &hKey, NULL) == ERROR_SUCCESS) {
-            DWORD curVal = 999, cb = sizeof(curVal), zero = 0, one = 1;
-            if (RegQueryValueExW(hKey, L"TaskbarAnimations", NULL, NULL, (LPBYTE)&curVal, &cb) != ERROR_SUCCESS || curVal != 0) {
-                RegSetValueExW(hKey, L"TaskbarAnimations", 0, REG_DWORD, (const BYTE*)&zero, sizeof(zero));
+            DWORD curVal = 999, cb = sizeof(curVal), one = 1;
+            if (RegQueryValueExW(hKey, L"TaskbarAnimations", NULL, NULL, (LPBYTE)&curVal, &cb) != ERROR_SUCCESS || curVal != wantAnimReg) {
+                RegSetValueExW(hKey, L"TaskbarAnimations", 0, REG_DWORD, (const BYTE*)&wantAnimReg, sizeof(wantAnimReg));
                 changed = true;
             }
             cb = sizeof(curVal);
@@ -1313,7 +1324,7 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box, UINT dpi) {
     HGDIOBJ oldFont = SelectObject(hdc, g_hFontBold);
     SetTextColor(hdc, RGB(240, 246, 255));
     RECT titleRc = { box.left + ScalePx(22, dpi), box.top + ScalePx(12, dpi), box.right - ScalePx(290, dpi), box.top + ScalePx(36, dpi) };
-    DrawTextW(hdc, L"SurroundSplit v2.4.2 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(hdc, L"SurroundSplit v2.4.3 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     bool nvBugActive = g_nvBugActive;
     RECT pillRc = { box.right - ScalePx(276, dpi), box.top + ScalePx(11, dpi), box.right - ScalePx(22, dpi), box.top + ScalePx(35, dpi) };
@@ -1430,11 +1441,12 @@ static void PopulateSettingsControls() {
     else modIdx = 3;
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CMB_SPANMOD, CB_SETCURSEL, modIdx, 0);
 
-    int tbIdx = 1;
+    int tbIdx = 2;
     if (g_hcfg.taskbarAnimMs <= 10) tbIdx = 0;
-    else if (g_hcfg.taskbarAnimMs <= 55) tbIdx = 1;
-    else if (g_hcfg.taskbarAnimMs <= 95) tbIdx = 2;
-    else tbIdx = 3;
+    else if (g_hcfg.taskbarAnimMs <= 75) tbIdx = 1;
+    else if (g_hcfg.taskbarAnimMs <= 125) tbIdx = 2;
+    else if (g_hcfg.taskbarAnimMs <= 200) tbIdx = 3;
+    else tbIdx = 4;
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CMB_TBANIM, CB_SETCURSEL, tbIdx, 0);
 
     SetDlgItemInt(g_hSettingsWnd, IDC_EDT_BEZELGAP, (UINT)g_hcfg.bezelGapPx, FALSE);
@@ -1462,7 +1474,7 @@ static void SaveSettingsFromControls() {
     int modVal = (modIdx == 0) ? 1 : (modIdx == 1 ? 2 : (modIdx == 2 ? 3 : 0));
     WriteIniInt(L"SpanModifier", modVal);
     int tbIdx = (int)SendDlgItemMessageW(g_hSettingsWnd, IDC_CMB_TBANIM, CB_GETCURSEL, 0, 0);
-    int tbVal = (tbIdx == 0) ? 1 : (tbIdx == 1 ? 35 : (tbIdx == 2 ? 75 : 120));
+    int tbVal = (tbIdx == 0) ? 1 : (tbIdx == 1 ? 55 : (tbIdx == 2 ? 95 : (tbIdx == 3 ? 155 : 250)));
     WriteIniInt(L"TaskbarAnimMs", tbVal);
 
     BOOL ok = FALSE;
@@ -1603,10 +1615,11 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
 
         AddChildCtrl(hwnd, L"STATIC", L"Taskbar Slide Speed:", SS_NOPREFIX, 0, 0, 10, 10, IDC_LBL_TBANIM);
         HWND hTbAnim = AddChildCtrl(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 0, 0, 10, 100, IDC_CMB_TBANIM);
-        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Instant (0-1 ms - Zero Slide Animation)");
-        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Ultra-Fast (35 ms - ~10x Faster than Windows Default)");
-        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Fast (75 ms - ~5x Faster DWM Slide)");
-        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Smooth Fast (120 ms - ~3x Faster DWM Slide)");
+        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Instant (0 ms - Zero Slide Animation)");
+        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Ultra-Fast (55 ms - ~6x Faster VSync Slide)");
+        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Fast (95 ms - ~3.5x Faster VSync Slide, Default)");
+        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Medium-Fast (155 ms - ~2x Faster VSync Slide)");
+        SendMessageW(hTbAnim, CB_ADDSTRING, 0, (LPARAM)L"Stock Pace, VSync Smooth (250 ms - High-FPS Slide)");
         AddChildCtrl(hwnd, L"STATIC", L"Excluded Apps (.exe):", SS_NOPREFIX, 0, 0, 10, 10, IDC_LBL_EXCLUDED);
         CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 0, 0, 10, 10, hwnd, (HMENU)IDC_EDT_EXCLUDED, GetModuleHandleW(NULL), NULL);
 
@@ -1708,7 +1721,7 @@ static void OpenSettingsWindow() {
 
         g_hSettingsWnd = CreateWindowExW(
             0, L"SurroundSplitSettingsWnd",
-            L"SurroundSplit v2.4.2 \u2014 Settings & Multi-Monitor Dashboard",
+            L"SurroundSplit v2.4.3 \u2014 Settings & Multi-Monitor Dashboard",
             style, startX, startY, winW, winH,
             NULL, NULL, hInst, NULL);
     }
@@ -1736,10 +1749,11 @@ static void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.fastTaskbar ? MF_CHECKED : 0),       IDM_TOGGLE_FASTTASKBAR, L"Instant Auto-Hide Taskbar (Zero Delay)");
     HMENU hTbAnim = CreatePopupMenu();
     int curAnim = g_hcfg.taskbarAnimMs;
-    AppendMenuW(hTbAnim, MF_STRING | (curAnim <= 10 ? MF_CHECKED : 0),                 IDM_TBANIM_INSTANT, L"Instant (0-1 ms - Zero Slide)");
-    AppendMenuW(hTbAnim, MF_STRING | (curAnim > 10 && curAnim <= 55 ? MF_CHECKED : 0), IDM_TBANIM_ULTRA,   L"Ultra-Fast (35 ms - 10x Faster)");
-    AppendMenuW(hTbAnim, MF_STRING | (curAnim > 55 && curAnim <= 95 ? MF_CHECKED : 0), IDM_TBANIM_FAST,    L"Fast (75 ms - 5x Faster)");
-    AppendMenuW(hTbAnim, MF_STRING | (curAnim > 95 ? MF_CHECKED : 0),                  IDM_TBANIM_CRISP,   L"Smooth Fast (120 ms - 3x Faster)");
+    AppendMenuW(hTbAnim, MF_STRING | (curAnim <= 10 ? MF_CHECKED : 0),                   IDM_TBANIM_INSTANT, L"Instant (0 ms - Zero Slide)");
+    AppendMenuW(hTbAnim, MF_STRING | (curAnim > 10 && curAnim <= 75 ? MF_CHECKED : 0),   IDM_TBANIM_ULTRA,   L"Ultra-Fast (55 ms - 6x Faster)");
+    AppendMenuW(hTbAnim, MF_STRING | (curAnim > 75 && curAnim <= 125 ? MF_CHECKED : 0),  IDM_TBANIM_FAST,    L"Fast (95 ms - 3.5x Faster, Default)");
+    AppendMenuW(hTbAnim, MF_STRING | (curAnim > 125 && curAnim <= 200 ? MF_CHECKED : 0), IDM_TBANIM_CRISP,   L"Medium-Fast (155 ms - 2x Faster)");
+    AppendMenuW(hTbAnim, MF_STRING | (curAnim > 200 ? MF_CHECKED : 0),                   IDM_TBANIM_SMOOTH,  L"Stock Pace, VSync Smooth (250 ms)");
     AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hTbAnim, L"Taskbar Animation Speed");
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.moveMonitorHotkeys ? MF_CHECKED : 0), IDM_TOGGLE_MOVEKEYS,   L"Monitor Hop && Power Hotkeys");
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.snapHotkeys ? MF_CHECKED : 0),        IDM_TOGGLE_SNAPKEYS,   L"Half && Quarter Tiling Hotkeys");
@@ -1809,9 +1823,10 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             case IDM_TOGGLE_BEZELSPAWN:  WriteIniInt(L"AutoFixBezelSpawns", g_hcfg.autoFixBezelSpawns ? 0 : 1); ReloadAndBroadcast(); break;
             case IDM_TOGGLE_FASTTASKBAR: WriteIniInt(L"FastTaskbar",        g_hcfg.fastTaskbar ? 0 : 1);        ReloadAndBroadcast(); break;
         case IDM_TBANIM_INSTANT: WriteIniInt(L"TaskbarAnimMs", 1);   ReloadAndBroadcast(); break;
-        case IDM_TBANIM_ULTRA:   WriteIniInt(L"TaskbarAnimMs", 35);  ReloadAndBroadcast(); break;
-        case IDM_TBANIM_FAST:    WriteIniInt(L"TaskbarAnimMs", 75);  ReloadAndBroadcast(); break;
-        case IDM_TBANIM_CRISP:   WriteIniInt(L"TaskbarAnimMs", 120); ReloadAndBroadcast(); break;
+            case IDM_TBANIM_ULTRA:   WriteIniInt(L"TaskbarAnimMs", 55);  ReloadAndBroadcast(); break;
+            case IDM_TBANIM_FAST:    WriteIniInt(L"TaskbarAnimMs", 95);  ReloadAndBroadcast(); break;
+            case IDM_TBANIM_CRISP:   WriteIniInt(L"TaskbarAnimMs", 155); ReloadAndBroadcast(); break;
+            case IDM_TBANIM_SMOOTH:  WriteIniInt(L"TaskbarAnimMs", 250); ReloadAndBroadcast(); break;
             case IDM_TOGGLE_MOVEKEYS:   WriteIniInt(L"MoveMonitorHotkeys", g_hcfg.moveMonitorHotkeys ? 0 : 1); ReloadAndBroadcast(); break;
             case IDM_TOGGLE_SNAPKEYS:   WriteIniInt(L"SnapHotkeys",        g_hcfg.snapHotkeys ? 0 : 1);        ReloadAndBroadcast(); break;
             case IDM_GRID_AUTO:         WriteIniInt(L"GridColumns", 0); ReloadAndBroadcast(); break;
