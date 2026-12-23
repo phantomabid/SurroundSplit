@@ -61,8 +61,43 @@ static void BroadcastMessageWithTaskbarThreads(UINT msg) {
 }
 
 #ifdef _WIN64
+#include <dbt.h>
 #define WM_TRAYICON (WM_APP + 1)
 static const COLORREF kPinnedBorderRgb = RGB(0, 188, 242);
+#ifndef DBT_DEVICEARRIVAL
+#define DBT_DEVICEARRIVAL 0x8000
+#endif
+#ifndef DBT_DEVICEREMOVECOMPLETE
+#define DBT_DEVICEREMOVECOMPLETE 0x8004
+#endif
+#ifndef DBT_DEVTYP_DEVICEINTERFACE
+#define DBT_DEVTYP_DEVICEINTERFACE 0x00000005
+#endif
+#ifndef QDC_ALL_PATHS
+#define QDC_ALL_PATHS 0x00000001
+#endif
+#ifndef SDC_TOPOLOGY_EXTEND
+#define SDC_TOPOLOGY_EXTEND 0x00000004
+#endif
+#ifndef SDC_APPLY
+#define SDC_APPLY 0x00000080
+#endif
+#ifndef SDC_NO_OPTIMIZATION
+#define SDC_NO_OPTIMIZATION 0x00000100
+#endif
+#ifndef SDC_ALLOW_CHANGES
+#define SDC_ALLOW_CHANGES 0x00000400
+#endif
+#ifndef SDC_PATH_PERSIST_IF_REQUIRED
+#define SDC_PATH_PERSIST_IF_REQUIRED 0x00000800
+#endif
+#ifndef DISPLAYCONFIG_PATH_ACTIVE
+#define DISPLAYCONFIG_PATH_ACTIVE 0x00000001
+#endif
+
+static const GUID kGuidDevInterfaceMonitor = {
+    0xE6F07B5F, 0xEE97, 0x4A90, { 0xB0, 0x76, 0x33, 0xF5, 0x7B, 0xF4, 0xEA, 0xA7 }
+};
 
 enum TrayMenuId {
     IDM_OPEN_SETTINGS    = 1000,
@@ -89,6 +124,7 @@ enum TrayMenuId {
     IDM_GATHER_WINDOWS   = 1034,
     IDM_PIN_TOPMOST = 1035,
     IDM_TBANIM_INSTANT = 1040, IDM_TBANIM_ULTRA = 1041, IDM_TBANIM_FAST = 1042, IDM_TBANIM_CRISP = 1043, IDM_TBANIM_SMOOTH = 1044,
+    IDM_TOGGLE_ASTERWAKE = 1045, IDM_WAKE_MONITOR_NOW = 1046,
     IDM_EXIT             = 1099
 };
 
@@ -127,7 +163,7 @@ enum HotkeyId {
     HK_SPAN_UNIV   = 10,
     HK_CENTER_COL  = 11,
     HK_PIN_TOP     = 12,
-    HK_GATHER_WINS = 13
+    HK_GATHER_WINS = 13, HK_WAKE_MON = 14
 };
 
 enum SnapStateCode {
@@ -160,16 +196,20 @@ struct HostConfig {
     bool    snapHotkeys;
     bool    trayIcon;
     bool    autoPatchNvSmartMax;
+    bool    asterMonitorWake;
+    int     asterWakeTargetHz;
     wchar_t excludedProcesses[1024];
 };
 
 enum HostTimerId {
-    TIMER_TASKBAR_WAKE = 1
+    TIMER_TASKBAR_WAKE = 1, TIMER_ASTER_HOTPLUG = 2
 };
 
-static HostConfig       g_hcfg = { true, 0, 3000, 0, true, true, true, true, true, 95, 1, MOD_SHIFT, VK_F11, true, true, true, true, {0} };
+static HostConfig       g_hcfg = { true, 0, 3000, 0, true, true, true, true, true, 95, 1, MOD_SHIFT, VK_F11, true, true, true, true, true, 0, {0} };
 static wchar_t          g_dirPath[MAX_PATH]       = { 0 };
 static wchar_t          g_iniPath[MAX_PATH]       = { 0 };
+static wchar_t          g_stateIniPath[MAX_PATH]  = { 0 };
+static HDEVNOTIFY       g_hMonDevNotify           = NULL;
 static wchar_t          g_backupIniPath[MAX_PATH] = { 0 };
 static HANDLE           g_hQuitEvent        = NULL;
 static HWND             g_hTrayWnd          = NULL;
@@ -232,6 +272,9 @@ static void LoadHostConfig() {
     g_hcfg.snapHotkeys         = GetPrivateProfileIntW(L"General", L"SnapHotkeys", 1, g_iniPath) != 0;
     g_hcfg.trayIcon            = GetPrivateProfileIntW(L"General", L"TrayIcon", 1, g_iniPath) != 0;
     g_hcfg.autoPatchNvSmartMax = GetPrivateProfileIntW(L"General", L"AutoPatchNvSmartMax", 1, g_iniPath) != 0;
+    g_hcfg.asterMonitorWake    = GetPrivateProfileIntW(L"General", L"AsterMonitorWake", 1, g_iniPath) != 0;
+    g_hcfg.asterWakeTargetHz   = GetPrivateProfileIntW(L"General", L"AsterWakeTargetHz", 0, g_iniPath);
+    if (g_hcfg.asterWakeTargetHz < 0 || g_hcfg.asterWakeTargetHz > 600) g_hcfg.asterWakeTargetHz = 0;
     GetPrivateProfileStringW(L"General", L"ExcludedProcesses", L"", g_hcfg.excludedProcesses, 1024, g_iniPath);
 }
 
@@ -242,7 +285,7 @@ static void WriteIniInt(const wchar_t* key, int val) {
 }
 
 static void ApplyHotkeys() {
-    for (int id = HK_SPAN_FS; id <= HK_GATHER_WINS; ++id) {
+    for (int id = HK_SPAN_FS; id <= HK_WAKE_MON; ++id) {
         UnregisterHotKey(NULL, id);
     }
 
@@ -258,6 +301,7 @@ static void ApplyHotkeys() {
         RegisterHotKey(NULL, HK_CENTER_COL,  MOD_WIN | MOD_ALT | MOD_NOREPEAT, 'C');
         RegisterHotKey(NULL, HK_PIN_TOP,     MOD_WIN | MOD_ALT | MOD_NOREPEAT, 'T');
         RegisterHotKey(NULL, HK_GATHER_WINS, MOD_WIN | MOD_ALT | MOD_NOREPEAT, VK_HOME);
+        RegisterHotKey(NULL, HK_WAKE_MON, MOD_WIN | MOD_ALT | MOD_NOREPEAT, 'R');
     }
     if (g_hcfg.snapHotkeys) {
         RegisterHotKey(NULL, HK_MAX_COL,     MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_UP);
@@ -273,8 +317,8 @@ static void UpdateTrayIcon() {
     if (!g_hTrayWnd) return;
     if (g_hcfg.trayIcon) {
         wcscpy_s(g_nid.szTip, g_hcfg.enabled
-            ? L"SurroundSplit v2.4.3 (Active - Double-click for Settings)"
-            : L"SurroundSplit v2.4.3 (Paused - Double-click for Settings)");
+            ? L"SurroundSplit v2.5.0 (Active - Double-click for Settings)"
+            : L"SurroundSplit v2.5.0 (Paused - Double-click for Settings)");
         if (!g_trayAdded) {
             g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &g_nid) == TRUE);
         } else {
@@ -289,10 +333,12 @@ static void UpdateTrayIcon() {
 static void PopulateSettingsControls();
 static bool IsNvSmartMaxDllPresent();
 static void SyncFastTaskbarResponsiveness();
+static void SyncAsterHotplugWatcher();
 
 static void ReloadAndBroadcast() {
     LoadHostConfig();
     SyncFastTaskbarResponsiveness();
+    SyncAsterHotplugWatcher();
     ApplyHotkeys();
     UpdateTrayIcon();
     if (g_hSettingsWnd && IsWindow(g_hSettingsWnd)) {
@@ -1232,6 +1278,458 @@ static void StepFastTaskbarEdgeWake() {
     }
 }
 
+// --- ibik ASTER Hotplug Monitor Wake Engine (60 Hz Hardware Link Handshake + Auto High-Hz Restore) ---
+struct KnownTargetKey {
+    LONG   adapterHigh;
+    DWORD  adapterLow;
+    UINT32 targetId;
+};
+
+static KnownTargetKey g_knownAvailTargets[32];
+static int            g_knownAvailTargetCount = -1;
+static int            g_knownNonSurroundCount = 0;
+static volatile LONG  g_asterWakeRunning      = 0;
+static volatile LONG  g_asterWakeRescan       = 0;
+static HANDLE         g_hGlobalWakeEvent      = NULL;
+
+static HANDLE OpenOrCreateCrossSessionEvent(const wchar_t* globalName, const wchar_t* localFallback) {
+    SECURITY_DESCRIPTOR sd;
+    SECURITY_ATTRIBUTES sa;
+    ZeroMemory(&sd, sizeof(sd));
+    ZeroMemory(&sa, sizeof(sa));
+    HANDLE hEv = NULL;
+    if (InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) &&
+        SetSecurityDescriptorDacl(&sd, TRUE, NULL, FALSE)) {
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = &sd;
+        sa.bInheritHandle = FALSE;
+        hEv = CreateEventW(&sa, FALSE, FALSE, globalName);
+    }
+    if (!hEv) hEv = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, globalName);
+    if (!hEv && localFallback) hEv = CreateEventW(NULL, FALSE, FALSE, localFallback);
+    return hEv;
+}
+
+static bool IsModeSurroundSpan(DWORD w, DWORD h, int minSurroundW) {
+    return (w >= (DWORD)minSurroundW && h > 0 && w >= h * 2);
+}
+
+static void BuildSanitizedMonitorHzKeys(const wchar_t* adapterDevName, DWORD w, DWORD h, wchar_t* outSpecificKey, size_t cchSpec, wchar_t* outResKey, size_t cchRes) {
+    swprintf_s(outResKey, cchRes, L"Res_%lux%lu", (unsigned long)w, (unsigned long)h);
+    DISPLAY_DEVICEW ddMon;
+    ZeroMemory(&ddMon, sizeof(ddMon));
+    ddMon.cb = sizeof(ddMon);
+    wchar_t cleanId[96];
+    cleanId[0] = L'\0';
+    if (adapterDevName && EnumDisplayDevicesW(adapterDevName, 0, &ddMon, 0) && ddMon.DeviceID[0]) {
+        size_t j = 0;
+        for (size_t i = 0; ddMon.DeviceID[i] != L'\0' && j + 1 < 96; ++i) {
+            wchar_t ch = ddMon.DeviceID[i];
+            if ((ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') || (ch >= L'0' && ch <= L'9')) cleanId[j++] = ch;
+            else if (j > 0 && cleanId[j - 1] != L'_') cleanId[j++] = L'_';
+        }
+        cleanId[j] = L'\0';
+    }
+    swprintf_s(outSpecificKey, cchSpec, L"Mon_%s_%lux%lu", cleanId[0] ? cleanId : L"Generic", (unsigned long)w, (unsigned long)h);
+}
+
+static void SaveMonitorHighHzToState(const wchar_t* stateIni, const wchar_t* adapterDevName, DWORD w, DWORD h, DWORD hz) {
+    if (!stateIni || !stateIni[0] || hz <= 60 || hz > 600 || w == 0 || h == 0) return;
+    wchar_t specKey[160], resKey[64], valBuf[16];
+    BuildSanitizedMonitorHzKeys(adapterDevName, w, h, specKey, 160, resKey, 64);
+    _ultow_s(hz, valBuf, 10);
+    WritePrivateProfileStringW(L"MonitorHz", specKey, valBuf, stateIni);
+    WritePrivateProfileStringW(L"MonitorHz", resKey,  valBuf, stateIni);
+}
+
+static DWORD LoadSavedMonitorHighHzFromState(const wchar_t* stateIni, const wchar_t* adapterDevName, DWORD w, DWORD h) {
+    if (!stateIni || !stateIni[0] || w == 0 || h == 0) return 0;
+    wchar_t specKey[160], resKey[64];
+    BuildSanitizedMonitorHzKeys(adapterDevName, w, h, specKey, 160, resKey, 64);
+    UINT hz = GetPrivateProfileIntW(L"MonitorHz", specKey, 0, stateIni);
+    if (hz <= 60) hz = GetPrivateProfileIntW(L"MonitorHz", resKey, 0, stateIni);
+    return (hz > 60 && hz <= 600) ? (DWORD)hz : 0;
+}
+
+static int SnapshotNonSurroundMonitorHzInSession(const wchar_t* stateIni, int minSurroundW) {
+    int nonSurroundAttached = 0;
+    DISPLAY_DEVICEW dd;
+    for (DWORD iDev = 0; iDev < 32; ++iDev) {
+        ZeroMemory(&dd, sizeof(dd));
+        dd.cb = sizeof(dd);
+        if (!EnumDisplayDevicesW(NULL, iDev, &dd, 0)) break;
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        if (dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) continue;
+        DEVMODEW dm;
+        ZeroMemory(&dm, sizeof(dm));
+        dm.dmSize = sizeof(dm);
+        if (!EnumDisplaySettingsExW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm, 0)) continue;
+        if (IsModeSurroundSpan(dm.dmPelsWidth, dm.dmPelsHeight, minSurroundW)) continue;
+        ++nonSurroundAttached;
+        if (dm.dmDisplayFrequency > 60 && dm.dmDisplayFrequency <= 600) {
+            SaveMonitorHighHzToState(stateIni, dd.DeviceName, dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
+        } else {
+            DEVMODEW dmReg;
+            ZeroMemory(&dmReg, sizeof(dmReg));
+            dmReg.dmSize = sizeof(dmReg);
+            if (EnumDisplaySettingsExW(dd.DeviceName, ENUM_REGISTRY_SETTINGS, &dmReg, 0) &&
+                dmReg.dmPelsWidth == dm.dmPelsWidth && dmReg.dmPelsHeight == dm.dmPelsHeight &&
+                dmReg.dmDisplayFrequency > 60 && dmReg.dmDisplayFrequency <= 600) {
+                SaveMonitorHighHzToState(stateIni, dd.DeviceName, dmReg.dmPelsWidth, dmReg.dmPelsHeight, dmReg.dmDisplayFrequency);
+            }
+        }
+    }
+    return nonSurroundAttached;
+}
+
+static bool FindMatchingDevModeForHz(const wchar_t* devName, const DEVMODEW& baseDm, DWORD desiredHz, bool allow59For60, DEVMODEW& outDm) {
+    DEVMODEW cand;
+    bool foundExact = false, foundNear = false;
+    DWORD bestDiff = 9999;
+    for (DWORD iMode = 0; ; ++iMode) {
+        ZeroMemory(&cand, sizeof(cand));
+        cand.dmSize = sizeof(cand);
+        if (!EnumDisplaySettingsExW(devName, iMode, &cand, 0)) break;
+        if (cand.dmPelsWidth != baseDm.dmPelsWidth || cand.dmPelsHeight != baseDm.dmPelsHeight) continue;
+        if (cand.dmBitsPerPel != 32 && baseDm.dmBitsPerPel == 32) continue;
+        if ((cand.dmFields & DM_DISPLAYORIENTATION) && (baseDm.dmFields & DM_DISPLAYORIENTATION) &&
+            cand.dmDisplayOrientation != baseDm.dmDisplayOrientation) continue;
+        if (cand.dmDisplayFrequency == desiredHz) { outDm = cand; foundExact = true; break; }
+        DWORD diff = (cand.dmDisplayFrequency > desiredHz) ? (cand.dmDisplayFrequency - desiredHz) : (desiredHz - cand.dmDisplayFrequency);
+        if ((allow59For60 && desiredHz == 60 && cand.dmDisplayFrequency == 59) || (diff <= 1 && diff < bestDiff)) {
+            outDm = cand; foundNear = true; bestDiff = diff;
+        }
+    }
+    if (!foundExact && !foundNear) { outDm = baseDm; outDm.dmDisplayFrequency = desiredHz; }
+    outDm.dmPosition = baseDm.dmPosition;
+    outDm.dmFields |= (DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY);
+    return (foundExact || foundNear);
+}
+
+static LONG ApplyForcedHardwareModeReset(const wchar_t* devName, DEVMODEW& dm) {
+    LONG res = ChangeDisplaySettingsExW(devName, &dm, NULL, CDS_UPDATEREGISTRY | CDS_GLOBAL | CDS_RESET, NULL);
+    if (res != DISP_CHANGE_SUCCESSFUL) res = ChangeDisplaySettingsExW(devName, &dm, NULL, CDS_UPDATEREGISTRY | CDS_RESET, NULL);
+    if (res != DISP_CHANGE_SUCCESSFUL) res = ChangeDisplaySettingsExW(devName, &dm, NULL, CDS_RESET, NULL);
+    return res;
+}
+
+static bool HasInactiveAvailablePhysicalTarget(bool& outHasSurroundActiveInSession, int minSurroundW) {
+    outHasSurroundActiveInSession = false;
+    DISPLAY_DEVICEW dd;
+    for (DWORD iDev = 0; iDev < 32; ++iDev) {
+        ZeroMemory(&dd, sizeof(dd));
+        dd.cb = sizeof(dd);
+        if (!EnumDisplayDevicesW(NULL, iDev, &dd, 0)) break;
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        DEVMODEW dm;
+        ZeroMemory(&dm, sizeof(dm));
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsExW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dm, 0) &&
+            IsModeSurroundSpan(dm.dmPelsWidth, dm.dmPelsHeight, minSurroundW)) {
+            outHasSurroundActiveInSession = true;
+        }
+    }
+    UINT32 numPaths = 0, numModes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) return false;
+    DISPLAYCONFIG_PATH_INFO* paths = (DISPLAYCONFIG_PATH_INFO*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, numPaths * sizeof(DISPLAYCONFIG_PATH_INFO));
+    DISPLAYCONFIG_MODE_INFO* modes = (DISPLAYCONFIG_MODE_INFO*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (numModes > 0 ? numModes : 1) * sizeof(DISPLAYCONFIG_MODE_INFO));
+    if (!paths || !modes) {
+        if (paths) HeapFree(GetProcessHeap(), 0, paths);
+        if (modes) HeapFree(GetProcessHeap(), 0, modes);
+        return false;
+    }
+    bool foundInactiveAvail = false;
+    if (QueryDisplayConfig(QDC_ALL_PATHS, &numPaths, paths, &numModes, modes, NULL) == ERROR_SUCCESS) {
+        for (UINT32 i = 0; i < numPaths; ++i) {
+            if (!paths[i].targetInfo.targetAvailable || (paths[i].flags & DISPLAYCONFIG_PATH_ACTIVE)) continue;
+            bool activeElsewhere = false;
+            for (UINT32 j = 0; j < numPaths; ++j) {
+                if ((paths[j].flags & DISPLAYCONFIG_PATH_ACTIVE) &&
+                    paths[j].targetInfo.adapterId.HighPart == paths[i].targetInfo.adapterId.HighPart &&
+                    paths[j].targetInfo.adapterId.LowPart  == paths[i].targetInfo.adapterId.LowPart &&
+                    paths[j].targetInfo.id                 == paths[i].targetInfo.id) {
+                    activeElsewhere = true; break;
+                }
+            }
+            if (!activeElsewhere) { foundInactiveAvail = true; break; }
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, paths);
+    HeapFree(GetProcessHeap(), 0, modes);
+    return foundInactiveAvail;
+}
+
+struct WakeTargetEntry {
+    wchar_t  devName[32];
+    DEVMODEW baseDm;
+    DWORD    targetHz;
+};
+
+static int RunSessionNonSurroundWakeSequence(const wchar_t* iniPath, const wchar_t* stateIni, bool expectPriorNonSurround) {
+    int minSurroundW = GetPrivateProfileIntW(L"General", L"MinSurroundWidth", 3000, iniPath);
+    if (minSurroundW < 1600) minSurroundW = 1600;
+    int forcedTargetHz = GetPrivateProfileIntW(L"General", L"AsterWakeTargetHz", 0, iniPath);
+    if (forcedTargetHz < 0 || forcedTargetHz > 600) forcedTargetHz = 0;
+
+    int attachedNonSurround = SnapshotNonSurroundMonitorHzInSession(stateIni, minSurroundW);
+    if (attachedNonSurround == 0) {
+        bool hasSurroundHere = false;
+        if (HasInactiveAvailablePhysicalTarget(hasSurroundHere, minSurroundW) && (expectPriorNonSurround || !hasSurroundHere)) {
+            SetDisplayConfig(0, NULL, 0, NULL, SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_NO_OPTIMIZATION | SDC_ALLOW_CHANGES | SDC_PATH_PERSIST_IF_REQUIRED);
+            Sleep(550);
+            attachedNonSurround = SnapshotNonSurroundMonitorHzInSession(stateIni, minSurroundW);
+        }
+    }
+
+    WakeTargetEntry targets[16];
+    int targetCount = 0;
+    DISPLAY_DEVICEW dd;
+    for (DWORD iDev = 0; iDev < 32 && targetCount < 16; ++iDev) {
+        ZeroMemory(&dd, sizeof(dd));
+        dd.cb = sizeof(dd);
+        if (!EnumDisplayDevicesW(NULL, iDev, &dd, 0)) break;
+        if (!(dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP)) continue;
+        if (dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) continue;
+
+        DEVMODEW dmCur;
+        ZeroMemory(&dmCur, sizeof(dmCur));
+        dmCur.dmSize = sizeof(dmCur);
+        if (!EnumDisplaySettingsExW(dd.DeviceName, ENUM_CURRENT_SETTINGS, &dmCur, 0)) {
+            if (!EnumDisplaySettingsExW(dd.DeviceName, ENUM_REGISTRY_SETTINGS, &dmCur, 0)) continue;
+        }
+        if (dmCur.dmPelsWidth == 0 || dmCur.dmPelsHeight == 0) continue;
+        if (IsModeSurroundSpan(dmCur.dmPelsWidth, dmCur.dmPelsHeight, minSurroundW)) continue;
+
+        DEVMODEW dmReg;
+        ZeroMemory(&dmReg, sizeof(dmReg));
+        dmReg.dmSize = sizeof(dmReg);
+        bool hasReg = (EnumDisplaySettingsExW(dd.DeviceName, ENUM_REGISTRY_SETTINGS, &dmReg, 0) != FALSE);
+
+        DWORD savedHz = LoadSavedMonitorHighHzFromState(stateIni, dd.DeviceName, dmCur.dmPelsWidth, dmCur.dmPelsHeight);
+        DWORD targetHz = 60;
+        if (forcedTargetHz >= 60) {
+            targetHz = (DWORD)forcedTargetHz;
+        } else if (dmCur.dmDisplayFrequency > 60 && dmCur.dmDisplayFrequency <= 600) {
+            targetHz = dmCur.dmDisplayFrequency;
+            SaveMonitorHighHzToState(stateIni, dd.DeviceName, dmCur.dmPelsWidth, dmCur.dmPelsHeight, targetHz);
+        } else if (savedHz > 60) {
+            targetHz = savedHz;
+        } else if (hasReg && dmReg.dmPelsWidth == dmCur.dmPelsWidth && dmReg.dmPelsHeight == dmCur.dmPelsHeight &&
+                   dmReg.dmDisplayFrequency > 60 && dmReg.dmDisplayFrequency <= 600) {
+            targetHz = dmReg.dmDisplayFrequency;
+            SaveMonitorHighHzToState(stateIni, dd.DeviceName, dmCur.dmPelsWidth, dmCur.dmPelsHeight, targetHz);
+        } else if (dmCur.dmDisplayFrequency >= 50) {
+            targetHz = dmCur.dmDisplayFrequency;
+        }
+
+        wcscpy_s(targets[targetCount].devName, dd.DeviceName);
+        targets[targetCount].baseDm   = dmCur;
+        targets[targetCount].targetHz = targetHz;
+        ++targetCount;
+    }
+
+    if (targetCount == 0) return 0;
+
+    bool anyNeedsHighRestore = false;
+    for (int i = 0; i < targetCount; ++i) {
+        DEVMODEW dm60;
+        FindMatchingDevModeForHz(targets[i].devName, targets[i].baseDm, 60, true, dm60);
+        ApplyForcedHardwareModeReset(targets[i].devName, dm60);
+        if (targets[i].targetHz > 60) anyNeedsHighRestore = true;
+    }
+    if (!anyNeedsHighRestore) return targetCount;
+
+    Sleep(1650);
+    for (int i = 0; i < targetCount; ++i) {
+        if (targets[i].targetHz <= 60) continue;
+        DEVMODEW dmHigh;
+        FindMatchingDevModeForHz(targets[i].devName, targets[i].baseDm, targets[i].targetHz, false, dmHigh);
+        ApplyForcedHardwareModeReset(targets[i].devName, dmHigh);
+    }
+
+    Sleep(1450);
+    for (int i = 0; i < targetCount; ++i) {
+        if (targets[i].targetHz <= 60) continue;
+        DEVMODEW dmVerify;
+        ZeroMemory(&dmVerify, sizeof(dmVerify));
+        dmVerify.dmSize = sizeof(dmVerify);
+        if (!EnumDisplaySettingsExW(targets[i].devName, ENUM_CURRENT_SETTINGS, &dmVerify, 0) ||
+            (dmVerify.dmDisplayFrequency + 2 < targets[i].targetHz)) {
+            DEVMODEW dmHigh;
+            FindMatchingDevModeForHz(targets[i].devName, targets[i].baseDm, targets[i].targetHz, false, dmHigh);
+            ApplyForcedHardwareModeReset(targets[i].devName, dmHigh);
+        }
+    }
+    return targetCount;
+}
+
+static DWORD WINAPI AsterWakeThreadProc(LPVOID lpParam) {
+    bool isManual = (lpParam != NULL);
+    for (;;) {
+        InterlockedExchange(&g_asterWakeRescan, 0);
+        Sleep(isManual ? 50 : 800);
+        int woke = RunSessionNonSurroundWakeSequence(g_iniPath, g_stateIniPath, g_knownNonSurroundCount > 0);
+        if (woke > 0) g_knownNonSurroundCount = woke;
+        isManual = false;
+        if (InterlockedCompareExchange(&g_asterWakeRescan, 0, 1) == 0) break;
+    }
+    InterlockedExchange(&g_asterWakeRunning, 0);
+    return 0;
+}
+
+static void TriggerAsterMonitorWake(bool isManual, bool signalCrossSession = true) {
+    if (!isManual && (!g_hcfg.enabled || !g_hcfg.asterMonitorWake)) return;
+    if (isManual && signalCrossSession && g_hGlobalWakeEvent) SetEvent(g_hGlobalWakeEvent);
+    if (InterlockedCompareExchange(&g_asterWakeRunning, 1, 0) != 0) {
+        if (!isManual) InterlockedExchange(&g_asterWakeRescan, 1);
+        return;
+    }
+    HANDLE hTh = CreateThread(NULL, 0, AsterWakeThreadProc, isManual ? (LPVOID)1 : NULL, 0, NULL);
+    if (hTh) CloseHandle(hTh);
+    else InterlockedExchange(&g_asterWakeRunning, 0);
+}
+
+static void PollPhysicalMonitorTargets(bool allowTriggerOnReconnect) {
+    if (g_asterWakeRunning == 0) {
+        int attached = SnapshotNonSurroundMonitorHzInSession(g_stateIniPath, g_hcfg.minSurroundWidth);
+        if (attached > g_knownNonSurroundCount) g_knownNonSurroundCount = attached;
+    }
+    UINT32 numPaths = 0, numModes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) return;
+    DISPLAYCONFIG_PATH_INFO* paths = (DISPLAYCONFIG_PATH_INFO*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, numPaths * sizeof(DISPLAYCONFIG_PATH_INFO));
+    DISPLAYCONFIG_MODE_INFO* modes = (DISPLAYCONFIG_MODE_INFO*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (numModes > 0 ? numModes : 1) * sizeof(DISPLAYCONFIG_MODE_INFO));
+    if (!paths || !modes) {
+        if (paths) HeapFree(GetProcessHeap(), 0, paths);
+        if (modes) HeapFree(GetProcessHeap(), 0, modes);
+        return;
+    }
+    if (QueryDisplayConfig(QDC_ALL_PATHS, &numPaths, paths, &numModes, modes, NULL) == ERROR_SUCCESS) {
+        KnownTargetKey curTargets[32];
+        int curCount = 0;
+        for (UINT32 i = 0; i < numPaths && curCount < 32; ++i) {
+            if (!paths[i].targetInfo.targetAvailable) continue;
+            LONG ah = paths[i].targetInfo.adapterId.HighPart;
+            DWORD al = paths[i].targetInfo.adapterId.LowPart;
+            UINT32 tid = paths[i].targetInfo.id;
+            bool dup = false;
+            for (int k = 0; k < curCount; ++k) {
+                if (curTargets[k].adapterHigh == ah && curTargets[k].adapterLow == al && curTargets[k].targetId == tid) { dup = true; break; }
+            }
+            if (!dup) {
+                curTargets[curCount].adapterHigh = ah;
+                curTargets[curCount].adapterLow  = al;
+                curTargets[curCount].targetId    = tid;
+                ++curCount;
+            }
+        }
+        bool newlyPluggedIn = false;
+        if (g_knownAvailTargetCount >= 0) {
+            for (int c = 0; c < curCount; ++c) {
+                bool existedBefore = false;
+                for (int p = 0; p < g_knownAvailTargetCount; ++p) {
+                    if (g_knownAvailTargets[p].adapterHigh == curTargets[c].adapterHigh &&
+                        g_knownAvailTargets[p].adapterLow  == curTargets[c].adapterLow &&
+                        g_knownAvailTargets[p].targetId    == curTargets[c].targetId) {
+                        existedBefore = true; break;
+                    }
+                }
+                if (!existedBefore) { newlyPluggedIn = true; break; }
+            }
+        }
+        for (int c = 0; c < curCount; ++c) g_knownAvailTargets[c] = curTargets[c];
+        g_knownAvailTargetCount = curCount;
+        if (newlyPluggedIn && allowTriggerOnReconnect && g_hcfg.enabled && g_hcfg.asterMonitorWake) {
+            TriggerAsterMonitorWake(false);
+        }
+    }
+    HeapFree(GetProcessHeap(), 0, paths);
+    HeapFree(GetProcessHeap(), 0, modes);
+}
+
+static void SyncAsterHotplugWatcher() {
+    if (!g_hTrayWnd) return;
+    if (g_hcfg.enabled && g_hcfg.asterMonitorWake) {
+        if (g_knownAvailTargetCount < 0) PollPhysicalMonitorTargets(false);
+        SetTimer(g_hTrayWnd, TIMER_ASTER_HOTPLUG, 1500, NULL);
+    } else {
+        KillTimer(g_hTrayWnd, TIMER_ASTER_HOTPLUG);
+    }
+}
+
+static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
+
+static int RunAsterWorkplaceMonitorGuard(HINSTANCE hInst) {
+    HANDLE hMainMtx = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\SurroundSplitHost64_Mutex");
+    if (hMainMtx) { CloseHandle(hMainMtx); return 0; }
+    HANDLE hGuardMtx = CreateMutexW(NULL, TRUE, L"Local\\SurroundSplitAsterGuard_Mutex");
+    if (!hGuardMtx || GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (hGuardMtx) CloseHandle(hGuardMtx);
+        return 0;
+    }
+    wchar_t dirPath[MAX_PATH];
+    GetModuleFileNameW(NULL, dirPath, MAX_PATH);
+    wchar_t* slash = wcsrchr(dirPath, L'\\');
+    if (slash) *(slash + 1) = L'\0';
+    wcscpy_s(g_dirPath, dirPath);
+    wcscpy_s(g_iniPath, dirPath);      wcscat_s(g_iniPath, L"config.ini");
+    wcscpy_s(g_stateIniPath, dirPath); wcscat_s(g_stateIniPath, L"state.ini");
+    LoadHostConfig();
+
+    HANDLE hQuit = OpenOrCreateCrossSessionEvent(L"Global\\SurroundSplit_QuitAllEvent", L"Local\\SurroundSplit_QuitEvent");
+    g_hGlobalWakeEvent = OpenOrCreateCrossSessionEvent(L"Global\\SurroundSplit_WakeMonitorsEvent", NULL);
+
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = TrayWndProc;
+    wc.hInstance     = hInst;
+    wc.lpszClassName = L"SurroundSplitAsterGuardWnd";
+    RegisterClassExW(&wc);
+
+    g_hTrayWnd = CreateWindowExW(0, L"SurroundSplitAsterGuardWnd", L"SurroundSplitGuard", 0, 0, 0, 0, 0, NULL, NULL, hInst, NULL);
+    if (g_hTrayWnd) {
+        DEV_BROADCAST_DEVICEINTERFACE_W dbi;
+        ZeroMemory(&dbi, sizeof(dbi));
+        dbi.dbcc_size       = sizeof(dbi);
+        dbi.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+        dbi.dbcc_classguid  = kGuidDevInterfaceMonitor;
+        g_hMonDevNotify = RegisterDeviceNotificationW(g_hTrayWnd, &dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
+    }
+    SyncAsterHotplugWatcher();
+
+    HANDLE waits[2];
+    DWORD waitCount = 0;
+    if (hQuit) waits[waitCount++] = hQuit;
+    if (g_hGlobalWakeEvent) waits[waitCount++] = g_hGlobalWakeEvent;
+
+    bool running = true;
+    while (running) {
+        DWORD w = MsgWaitForMultipleObjects(waitCount, waitCount > 0 ? waits : NULL, FALSE, INFINITE, QS_ALLINPUT);
+        if (hQuit && w == WAIT_OBJECT_0) {
+            running = false;
+        } else if (g_hGlobalWakeEvent && w == WAIT_OBJECT_0 + (hQuit ? 1 : 0)) {
+            LoadHostConfig();
+            TriggerAsterMonitorWake(true, false);
+        } else if (w == WAIT_OBJECT_0 + waitCount) {
+            MSG msg;
+            while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) running = false;
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        } else {
+            break;
+        }
+    }
+
+    if (g_hMonDevNotify) { UnregisterDeviceNotification(g_hMonDevNotify); g_hMonDevNotify = NULL; }
+    if (g_hTrayWnd) { KillTimer(g_hTrayWnd, TIMER_ASTER_HOTPLUG); DestroyWindow(g_hTrayWnd); }
+    if (g_hGlobalWakeEvent) { CloseHandle(g_hGlobalWakeEvent); g_hGlobalWakeEvent = NULL; }
+    if (hQuit) CloseHandle(hQuit);
+    CloseHandle(hGuardMtx);
+    return 0;
+}
+
 // --- Native Win32 Settings Dashboard & Live Monitor Map ---
 struct MonEntry {
     RECT rc;
@@ -1324,7 +1822,7 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box, UINT dpi) {
     HGDIOBJ oldFont = SelectObject(hdc, g_hFontBold);
     SetTextColor(hdc, RGB(240, 246, 255));
     RECT titleRc = { box.left + ScalePx(22, dpi), box.top + ScalePx(12, dpi), box.right - ScalePx(290, dpi), box.top + ScalePx(36, dpi) };
-    DrawTextW(hdc, L"SurroundSplit v2.4.3 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(hdc, L"SurroundSplit v2.5.0 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     bool nvBugActive = g_nvBugActive;
     RECT pillRc = { box.right - ScalePx(276, dpi), box.top + ScalePx(11, dpi), box.right - ScalePx(22, dpi), box.top + ScalePx(35, dpi) };
@@ -1426,6 +1924,7 @@ static void PopulateSettingsControls() {
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_ZEROSPILL,  BM_SETCHECK, g_hcfg.zeroSpillBorders    ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_BEZELSPAWN,  BM_SETCHECK, g_hcfg.autoFixBezelSpawns  ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_FASTTASKBAR, BM_SETCHECK, g_hcfg.fastTaskbar         ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_ASTERWAKE, BM_SETCHECK, g_hcfg.asterMonitorWake ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_MOVEKEYS,    BM_SETCHECK, g_hcfg.moveMonitorHotkeys  ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_SNAPKEYS,   BM_SETCHECK, g_hcfg.snapHotkeys         ? BST_CHECKED : BST_UNCHECKED, 0);
     SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_TRAYICON,   BM_SETCHECK, g_hcfg.trayIcon            ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1461,6 +1960,7 @@ static void SaveSettingsFromControls() {
     WriteIniInt(L"ZeroSpillBorders",    SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_ZEROSPILL,  BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
     WriteIniInt(L"AutoFixBezelSpawns",  SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_BEZELSPAWN,  BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
     WriteIniInt(L"FastTaskbar",         SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_FASTTASKBAR, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
+    WriteIniInt(L"AsterMonitorWake", SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_ASTERWAKE, BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
     WriteIniInt(L"MoveMonitorHotkeys",  SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_MOVEKEYS,    BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
     WriteIniInt(L"SnapHotkeys",         SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_SNAPKEYS,   BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
     WriteIniInt(L"TrayIcon",            SendDlgItemMessageW(g_hSettingsWnd, IDC_CHK_TRAYICON,   BM_GETCHECK, 0, 0) == BST_CHECKED ? 1 : 0);
@@ -1536,10 +2036,11 @@ static void RebuildUiFontsAndLayout(HWND hwnd, UINT dpi) {
         { IDC_CHK_ZEROSPILL,   xL, y + stepY * 3, fullW, rowH },
         { IDC_CHK_BEZELSPAWN,  xL, y + stepY * 4, fullW, rowH },
         { IDC_CHK_FASTTASKBAR, xL, y + stepY * 5, fullW, rowH },
-        { IDC_CHK_MOVEKEYS,    xL, y + stepY * 6, fullW, rowH },
-        { IDC_CHK_SNAPKEYS,    xL, y + stepY * 7, fullW, rowH },
-        { IDC_CHK_TRAYICON,    xL,                y + stepY * 8, ScalePx(325, dpi), rowH },
-        { IDC_CHK_AUTONV,      ScalePx(360, dpi), y + stepY * 8, ScalePx(338, dpi), rowH }
+        { IDC_CHK_ASTERWAKE,   xL, y + stepY * 6, fullW, rowH },
+        { IDC_CHK_MOVEKEYS,    xL, y + stepY * 7, fullW, rowH },
+        { IDC_CHK_SNAPKEYS,    xL, y + stepY * 8, fullW, rowH },
+        { IDC_CHK_TRAYICON,    xL,                y + stepY * 9, ScalePx(325, dpi), rowH },
+        { IDC_CHK_AUTONV,      ScalePx(360, dpi), y + stepY * 9, ScalePx(338, dpi), rowH }
     };
     for (size_t i = 0; i < sizeof(boxes) / sizeof(boxes[0]); ++i) {
         HWND c = GetDlgItem(hwnd, boxes[i].id);
@@ -1548,7 +2049,7 @@ static void RebuildUiFontsAndLayout(HWND hwnd, UINT dpi) {
             SetWindowPos(c, NULL, boxes[i].x, boxes[i].y, boxes[i].w, boxes[i].h, SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
-    y += stepY * 8 + ScalePx(33, dpi);
+    y += stepY * 9 + ScalePx(33, dpi);
 
     CtrlBox tail[] = {
         { IDC_LBL_GRID,     xL,                y + ScalePx(4, dpi), ScalePx(168, dpi), ScalePx(22, dpi) },
@@ -1562,10 +2063,11 @@ static void RebuildUiFontsAndLayout(HWND hwnd, UINT dpi) {
         { IDC_CMB_TBANIM,   ScalePx(194, dpi), y + ScalePx(72, dpi),  ScalePx(504, dpi), ScalePx(180, dpi) },
         { IDC_LBL_EXCLUDED, xL,                y + ScalePx(112, dpi), ScalePx(168, dpi), ScalePx(22, dpi) },
         { IDC_EDT_EXCLUDED, ScalePx(194, dpi), y + ScalePx(108, dpi), ScalePx(504, dpi), ScalePx(25, dpi) },
-        { IDC_BTN_SAVE,     xL,                y + ScalePx(150, dpi),ScalePx(174, dpi),ScalePx(34, dpi) },
-        { IDC_BTN_GATHER,   ScalePx(208, dpi), y + ScalePx(150, dpi),ScalePx(154, dpi),ScalePx(34, dpi) },
-        { IDC_BTN_FIXNV,    ScalePx(374, dpi), y + ScalePx(150, dpi),ScalePx(174, dpi),ScalePx(34, dpi) },
-        { IDC_BTN_CLOSE,    ScalePx(560, dpi), y + ScalePx(150, dpi),ScalePx(138, dpi),ScalePx(34, dpi) }
+        { IDC_BTN_SAVE,     xL,                y + ScalePx(150, dpi),ScalePx(148, dpi), ScalePx(34, dpi) },
+        { IDC_BTN_WAKEMON,  ScalePx(178, dpi), y + ScalePx(150, dpi),ScalePx(136, dpi), ScalePx(34, dpi) },
+        { IDC_BTN_GATHER,   ScalePx(322, dpi), y + ScalePx(150, dpi),ScalePx(126, dpi), ScalePx(34, dpi) },
+        { IDC_BTN_FIXNV,    ScalePx(456, dpi), y + ScalePx(150, dpi),ScalePx(142, dpi), ScalePx(34, dpi) },
+        { IDC_BTN_CLOSE,    ScalePx(606, dpi), y + ScalePx(150, dpi),ScalePx(92, dpi),  ScalePx(34, dpi) }
     };
     for (size_t i = 0; i < sizeof(tail) / sizeof(tail[0]); ++i) {
         HWND c = GetDlgItem(hwnd, tail[i].id);
@@ -1589,7 +2091,8 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         AddChildCtrl(hwnd, L"BUTTON", L"Zero-Spill Seamless Borders (Eliminate 10px bezel overhang)",            BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_ZEROSPILL);
         AddChildCtrl(hwnd, L"BUTTON", L"Auto-Center Popups && New Apps Spawning Across Bezel Seams",             BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_BEZELSPAWN);
         AddChildCtrl(hwnd, L"BUTTON", L"Instant Auto-Hide Taskbar (Remove Hover Delay, Slide Lag && Buried Z-Order)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_FASTTASKBAR);
-        AddChildCtrl(hwnd, L"BUTTON", L"Monitor Hop && Power Hotkeys (Ctrl+Alt+L/R, Win+Alt+S/C/T/Home)",        BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_MOVEKEYS);
+        AddChildCtrl(hwnd, L"BUTTON", L"ASTER Hotplug Monitor Wake (60Hz Link Handshake + Auto High-Hz Restore)", BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_ASTERWAKE);
+        AddChildCtrl(hwnd, L"BUTTON", L"Monitor Hop && Power Hotkeys (Ctrl+Alt+L/R, Win+Alt+S/C/T/R/Home)",        BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_MOVEKEYS);
         AddChildCtrl(hwnd, L"BUTTON", L"Per-Monitor Half && Quarter Tiling Hotkeys (Ctrl+Alt+Up/Dn && +Shift)",  BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_SNAPKEYS);
         AddChildCtrl(hwnd, L"BUTTON", L"Show SurroundSplit Icon in System Tray",                                 BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_TRAYICON);
         AddChildCtrl(hwnd, L"BUTTON", L"Auto-Heal Taskbar After Driver Updates",                                 BS_AUTOCHECKBOX | WS_TABSTOP, 0, 0, 10, 10, IDC_CHK_AUTONV);
@@ -1624,6 +2127,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
         CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | WS_TABSTOP, 0, 0, 10, 10, hwnd, (HMENU)IDC_EDT_EXCLUDED, GetModuleHandleW(NULL), NULL);
 
         AddChildCtrl(hwnd, L"BUTTON", L"Save && Apply Live",  BS_DEFPUSHBUTTON | WS_TABSTOP, 0, 0, 10, 10, IDC_BTN_SAVE);
+        AddChildCtrl(hwnd, L"BUTTON", L"Wake 3rd Monitor", BS_PUSHBUTTON | WS_TABSTOP, 0, 0, 10, 10, IDC_BTN_WAKEMON);
         AddChildCtrl(hwnd, L"BUTTON", L"Gather Stranded",     BS_PUSHBUTTON | WS_TABSTOP,    0, 0, 10, 10, IDC_BTN_GATHER);
         AddChildCtrl(hwnd, L"BUTTON", L"Fix NVIDIA Taskbar",  BS_PUSHBUTTON | WS_TABSTOP,    0, 0, 10, 10, IDC_BTN_FIXNV);
         AddChildCtrl(hwnd, L"BUTTON", L"Close",               BS_PUSHBUTTON | WS_TABSTOP,    0, 0, 10, 10, IDC_BTN_CLOSE);
@@ -1667,6 +2171,7 @@ static LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPA
     if (uMsg == WM_COMMAND) {
         switch (LOWORD(wParam)) {
             case IDC_BTN_SAVE:   SaveSettingsFromControls(); break;
+            case IDC_BTN_WAKEMON: TriggerAsterMonitorWake(true); break;
             case IDC_BTN_GATHER: HandleGatherWindowsHotkey(); break;
             case IDC_BTN_FIXNV:  LaunchFixNvSmartMax(); break;
             case IDC_BTN_CLOSE:  ShowWindow(hwnd, SW_HIDE); break;
@@ -1695,7 +2200,7 @@ static void OpenSettingsWindow() {
         RegisterClassExW(&wc);
 
         UINT dpi = GetUiDpiForHwnd(NULL);
-        RECT wr = { 0, 0, ScalePx(720, dpi), ScalePx(615, dpi) };
+        RECT wr = { 0, 0, ScalePx(720, dpi), ScalePx(641, dpi) };
         DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
         AdjustWindowRect(&wr, style, FALSE);
         int winW = wr.right - wr.left;
@@ -1721,7 +2226,7 @@ static void OpenSettingsWindow() {
 
         g_hSettingsWnd = CreateWindowExW(
             0, L"SurroundSplitSettingsWnd",
-            L"SurroundSplit v2.4.3 \u2014 Settings & Multi-Monitor Dashboard",
+            L"SurroundSplit v2.5.0 \u2014 Settings & Multi-Monitor Dashboard",
             style, startX, startY, winW, winH,
             NULL, NULL, hInst, NULL);
     }
@@ -1755,6 +2260,7 @@ static void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(hTbAnim, MF_STRING | (curAnim > 125 && curAnim <= 200 ? MF_CHECKED : 0), IDM_TBANIM_CRISP,   L"Medium-Fast (155 ms - 2x Faster)");
     AppendMenuW(hTbAnim, MF_STRING | (curAnim > 200 ? MF_CHECKED : 0),                   IDM_TBANIM_SMOOTH,  L"Stock Pace, VSync Smooth (250 ms)");
     AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hTbAnim, L"Taskbar Animation Speed");
+    AppendMenuW(hMenu, MF_STRING | (g_hcfg.asterMonitorWake ? MF_CHECKED : 0), IDM_TOGGLE_ASTERWAKE, L"ASTER Hotplug Monitor Wake (60Hz -> High-Hz)");
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.moveMonitorHotkeys ? MF_CHECKED : 0), IDM_TOGGLE_MOVEKEYS,   L"Monitor Hop && Power Hotkeys");
     AppendMenuW(hMenu, MF_STRING | (g_hcfg.snapHotkeys ? MF_CHECKED : 0),        IDM_TOGGLE_SNAPKEYS,   L"Half && Quarter Tiling Hotkeys");
 
@@ -1773,6 +2279,7 @@ static void ShowTrayMenu(HWND hwnd) {
     AppendMenuW(hMenu, MF_POPUP, (UINT_PTR)hMod, L"Multi-Monitor Span Modifier");
 
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hMenu, MF_STRING, IDM_WAKE_MONITOR_NOW, L"Wake / Revive 3rd Monitor Now (Win+Alt+R)");
     AppendMenuW(hMenu, MF_STRING, IDM_GATHER_WINDOWS, L"Gather Stranded Windows Here (Win+Alt+Home)");
     AppendMenuW(hMenu, MF_STRING, IDM_FIX_NVSMARTMAX, L"Re-Disable NVIDIA nvsmartmax (Fix Taskbar)");
     AppendMenuW(hMenu, MF_STRING, IDM_EDIT_CONFIG,    L"Open Raw config.ini...");
@@ -1797,9 +2304,24 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
         UpdateTrayIcon();
         return 0;
     }
-    if (uMsg == WM_TIMER && wParam == TIMER_TASKBAR_WAKE) {
-        StepFastTaskbarEdgeWake();
-        return 0;
+    if (uMsg == WM_TIMER) {
+        if (wParam == TIMER_TASKBAR_WAKE) { StepFastTaskbarEdgeWake(); return 0; }
+        if (wParam == TIMER_ASTER_HOTPLUG) { PollPhysicalMonitorTargets(true); return 0; }
+    }
+    if (uMsg == WM_DEVICECHANGE && lParam != 0) {
+        if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE) {
+            DEV_BROADCAST_HDR* hdr = (DEV_BROADCAST_HDR*)lParam;
+            if (hdr->dbch_devicetype == DBT_DEVTYP_DEVICEINTERFACE) {
+                DEV_BROADCAST_DEVICEINTERFACE_W* dbi = (DEV_BROADCAST_DEVICEINTERFACE_W*)lParam;
+                if (memcmp(&dbi->dbcc_classguid, &kGuidDevInterfaceMonitor, sizeof(GUID)) == 0) {
+                    if (wParam == DBT_DEVICEREMOVECOMPLETE) PollPhysicalMonitorTargets(false);
+                    else if (wParam == DBT_DEVICEARRIVAL && g_hcfg.enabled && g_hcfg.asterMonitorWake) TriggerAsterMonitorWake(false);
+                }
+            }
+        }
+    }
+    if (uMsg == WM_DISPLAYCHANGE) {
+        if (g_asterWakeRunning == 0) SnapshotNonSurroundMonitorHzInSession(g_stateIniPath, g_hcfg.minSurroundWidth);
     }
     if (g_msgOpenGui != 0 && uMsg == g_msgOpenGui) {
         OpenSettingsWindow();
@@ -1822,6 +2344,8 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM 
             case IDM_TOGGLE_ZEROSPILL:  WriteIniInt(L"ZeroSpillBorders",   g_hcfg.zeroSpillBorders ? 0 : 1);   ReloadAndBroadcast(); break;
             case IDM_TOGGLE_BEZELSPAWN:  WriteIniInt(L"AutoFixBezelSpawns", g_hcfg.autoFixBezelSpawns ? 0 : 1); ReloadAndBroadcast(); break;
             case IDM_TOGGLE_FASTTASKBAR: WriteIniInt(L"FastTaskbar",        g_hcfg.fastTaskbar ? 0 : 1);        ReloadAndBroadcast(); break;
+            case IDM_TOGGLE_ASTERWAKE: WriteIniInt(L"AsterMonitorWake", g_hcfg.asterMonitorWake ? 0 : 1); ReloadAndBroadcast(); break;
+            case IDM_WAKE_MONITOR_NOW: TriggerAsterMonitorWake(true); break;
         case IDM_TBANIM_INSTANT: WriteIniInt(L"TaskbarAnimMs", 1);   ReloadAndBroadcast(); break;
             case IDM_TBANIM_ULTRA:   WriteIniInt(L"TaskbarAnimMs", 55);  ReloadAndBroadcast(); break;
             case IDM_TBANIM_FAST:    WriteIniInt(L"TaskbarAnimMs", 95);  ReloadAndBroadcast(); break;
@@ -1877,6 +2401,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     EnablePerMonitorDpiV2();
 
 #ifdef _WIN64
+    if (lpCmdLine && wcsstr(lpCmdLine, L"--aster-monitor-guard") != NULL) {
+        return RunAsterWorkplaceMonitorGuard(hInst);
+    }
     const wchar_t* kMutexName    = L"Local\\SurroundSplitHost64_Mutex";
     const wchar_t* kDefaultDll   = L"SurroundSplit64.dll";
     const wchar_t* kStateDllKey  = L"ActiveDll64";
@@ -1980,6 +2507,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     wcscpy_s(g_dirPath, dirPath);
     wcscpy_s(g_iniPath, dirPath);
     wcscat_s(g_iniPath, L"config.ini");
+    wcscpy_s(g_stateIniPath, dirPath);
+    wcscat_s(g_stateIniPath, L"state.ini");
     wcscpy_s(g_backupIniPath, dirPath);
     wcscat_s(g_backupIniPath, L"taskbar_backup.ini");
     g_msgReload         = RegisterWindowMessageW(L"SurroundSplit_ReloadMsg");
@@ -1999,7 +2528,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
 
     g_hTrayWnd = CreateWindowExW(0, L"SurroundSplitTrayWnd", L"SurroundSplit", 0, 0, 0, 0, 0, NULL, NULL, hInst, NULL);
     AllowUipiMessage(g_hTrayWnd, g_msgOpenGui);
+    g_hGlobalWakeEvent = OpenOrCreateCrossSessionEvent(L"Global\\SurroundSplit_WakeMonitorsEvent", NULL);
+    if (g_hTrayWnd) {
+        DEV_BROADCAST_DEVICEINTERFACE_W dbi;
+        ZeroMemory(&dbi, sizeof(dbi));
+        dbi.dbcc_size       = sizeof(dbi);
+        dbi.dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+        dbi.dbcc_classguid  = kGuidDevInterfaceMonitor;
+        g_hMonDevNotify = RegisterDeviceNotificationW(g_hTrayWnd, &dbi, DEVICE_NOTIFY_WINDOW_HANDLE);
+    }
     SyncFastTaskbarResponsiveness();
+    SyncAsterHotplugWatcher();
 
     HICON hTrayIcon = ExtractIconW(hInst, L"imageres.dll", 109);
     bool ownTrayIcon = (hTrayIcon != NULL && hTrayIcon != (HICON)1);
@@ -2073,6 +2612,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
                         case HK_CENTER_COL:  HandleCenterWindowHotkey(); break;
                         case HK_PIN_TOP:     HandlePinTopmostHotkey(); break;
                         case HK_GATHER_WINS: HandleGatherWindowsHotkey(); break;
+                        case HK_WAKE_MON:    TriggerAsterMonitorWake(true); break;
                     }
                 }
                 if (g_hSettingsWnd && IsWindowVisible(g_hSettingsWnd) && IsDialogMessageW(g_hSettingsWnd, &msg)) {
@@ -2088,14 +2628,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR lpCmdLine, int) {
     }
 
 #ifdef _WIN64
-    for (int id = HK_SPAN_FS; id <= HK_GATHER_WINS; ++id) {
+    for (int id = HK_SPAN_FS; id <= HK_WAKE_MON; ++id) {
         UnregisterHotKey(NULL, id);
     }
     if (g_trayAdded) {
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         g_trayAdded = false;
     }
+    if (g_hGlobalWakeEvent) {
+        CloseHandle(g_hGlobalWakeEvent);
+        g_hGlobalWakeEvent = NULL;
+    }
+    if (g_hMonDevNotify) {
+        UnregisterDeviceNotification(g_hMonDevNotify);
+        g_hMonDevNotify = NULL;
+    }
     if (g_hTrayWnd) KillTimer(g_hTrayWnd, TIMER_TASKBAR_WAKE);
+    if (g_hTrayWnd) KillTimer(g_hTrayWnd, TIMER_ASTER_HOTPLUG);
     if (g_hSettingsWnd) DestroyWindow(g_hSettingsWnd);
     if (g_hTrayWnd)     DestroyWindow(g_hTrayWnd);
     if (g_hFontUi)      DeleteObject(g_hFontUi);
