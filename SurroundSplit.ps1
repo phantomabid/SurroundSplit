@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    SurroundSplit v2.4.3 - Spanned Taskbar + Zero-Spill Per-Monitor Maximize, Fullscreen, Native Windows 11 Snap Integration, Tiling & Settings Dashboard for NVIDIA Surround on Windows 10/11.
+    SurroundSplit v2.5.0 - Spanned Taskbar + Zero-Spill Per-Monitor Maximize, Fullscreen, Native Windows 11 Snap Integration, Tiling & Settings Dashboard for NVIDIA Surround on Windows 10/11.
 
 .DESCRIPTION
     All-in-one installer, compiler, NVIDIA nvsmartmax patcher, GUI/CLI configurator, and uninstaller.
@@ -72,12 +72,14 @@ public static class SSMMsg {
 }
 
 function Stop-SurroundSplitProcesses {
-    try {
-        $ev = [System.Threading.EventWaitHandle]::OpenExisting("Local\SurroundSplit_QuitEvent")
-        $ev.Set() | Out-Null
-        $ev.Dispose()
-        Start-Sleep -Milliseconds 500
-    } catch {}
+    foreach ($evName in @("Global\SurroundSplit_QuitAllEvent", "Local\SurroundSplit_QuitEvent")) {
+        try {
+            $ev = [System.Threading.EventWaitHandle]::OpenExisting($evName)
+            $ev.Set() | Out-Null
+            $ev.Dispose()
+        } catch {}
+    }
+    Start-Sleep -Milliseconds 450
     Stop-Process -Name "SurroundSplitMax", "SurroundSplitHost64", "SurroundSplitHost32" -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 250
 }
@@ -212,7 +214,7 @@ function Build-SurroundSplitBinaries {
     Copy-Item -Path $dllSrc -Destination (Join-Path $OutDir "SurroundSplitDll.cpp") -Force
     Copy-Item -Path $hostSrc -Destination (Join-Path $OutDir "SurroundSplitHost.cpp") -Force
 
-    Write-Host "[*] Compiling 64-bit & 32-bit SurroundSplit v2.4.3 native binaries with MSVC ($($msvc.VsPath))..." -ForegroundColor Cyan
+    Write-Host "[*] Compiling 64-bit & 32-bit SurroundSplit v2.5.0 native binaries with MSVC ($($msvc.VsPath))..." -ForegroundColor Cyan
     & cmd.exe /c "`"$($msvc.Vc64)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit64.dll && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost64.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED"
     & cmd.exe /c "`"$($msvc.Vc32)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit32.dll && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost32.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED"
 
@@ -343,7 +345,7 @@ function Install-SurroundSplit {
     $hasPrebuilt = (-not $ForceRebuild) -and (($BinNames | Where-Object { Test-Path (Join-Path $prebuiltDir $_) }).Count -eq 4)
 
     if ($hasPrebuilt) {
-        Write-Host "[*] Installing pre-compiled SurroundSplit v2.4.3 binaries from '$prebuiltDir'..." -ForegroundColor Cyan
+        Write-Host "[*] Installing pre-compiled SurroundSplit v2.5.0 binaries from '$prebuiltDir'..." -ForegroundColor Cyan
         foreach ($b in $BinNames) {
             Copy-Item -Path (Join-Path $prebuiltDir $b) -Destination (Join-Path $InstallDir $b) -Force
         }
@@ -362,9 +364,33 @@ function Install-SurroundSplit {
         $s32 = "SurroundSplit32_$stamp.dll"
         Copy-Item -Path (Join-Path $InstallDir "SurroundSplit64.dll") -Destination (Join-Path $InstallDir $s64) -Force
         Copy-Item -Path (Join-Path $InstallDir "SurroundSplit32.dll") -Destination (Join-Path $InstallDir $s32) -Force
-        Set-Content -Path $stateIni -Value "[Internal]`r`nActiveDll64=$s64`r`nActiveDll32=$s32`r`n" -Encoding Unicode
-    } else {
-        Remove-Item -Path $stateIni -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path $stateIni)) {
+            Set-Content -Path $stateIni -Value "[Internal]\r\nActiveDll64=$s64\r\nActiveDll32=$s32\r\n" -Encoding Unicode
+        } else {
+            $k32s = @"
+using System;
+using System.Runtime.InteropServices;
+public static class SSMIni {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern bool WritePrivateProfileString(string lpAppName, string lpKeyName, string lpString, string lpFileName);
+}
+"@
+            if (-not ("SSMIni" -as [type])) { Add-Type -TypeDefinition $k32s -ErrorAction SilentlyContinue | Out-Null }
+            [SSMIni]::WritePrivateProfileString("Internal", "ActiveDll64", $s64, $stateIni) | Out-Null
+            [SSMIni]::WritePrivateProfileString("Internal", "ActiveDll32", $s32, $stateIni) | Out-Null
+        }
+    } elseif (Test-Path $stateIni) {
+        $k32s = @"
+using System;
+using System.Runtime.InteropServices;
+public static class SSMIni {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern bool WritePrivateProfileString(string lpAppName, string lpKeyName, string lpString, string lpFileName);
+}
+"@
+        if (-not ("SSMIni" -as [type])) { Add-Type -TypeDefinition $k32s -ErrorAction SilentlyContinue | Out-Null }
+        [SSMIni]::WritePrivateProfileString("Internal", "ActiveDll64", $null, $stateIni) | Out-Null
+        [SSMIni]::WritePrivateProfileString("Internal", "ActiveDll32", $null, $stateIni) | Out-Null
     }
 
     Copy-Item -Path $PSCommandPath -Destination (Join-Path $InstallDir "SurroundSplit.ps1") -Force -ErrorAction SilentlyContinue
@@ -388,7 +414,9 @@ function Install-SurroundSplit {
             @{K="AutoFixBezelSpawns"; V="1"},
             @{K="FastTaskbar"; V="1"},
         @{K="TaskbarAnimMs"; V="95"},
-            @{K="SnapHotkeys"; V="1"}
+            @{K="SnapHotkeys"; V="1"},
+            @{K="AsterMonitorWake"; V="1"},
+            @{K="AsterWakeTargetHz"; V="0"}
         )) {
             if ((Get-IniValue -Path $cfgDest -Key $pair.K -Default "__MISSING__") -eq "__MISSING__") {
                 Set-IniValue -Path $cfgDest -Key $pair.K -Value $pair.V
@@ -406,7 +434,19 @@ function Install-SurroundSplit {
         $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
         Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-        Write-Host "[OK] Registered auto-start Scheduled Task '$TaskName' (with automatic NVIDIA driver-update self-heal)." -ForegroundColor Green
+        $sharedGuardDir = Join-Path $env:ProgramData "SurroundSplit"
+        New-Item -ItemType Directory -Path $sharedGuardDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $InstallDir "SurroundSplitHost64.exe") -Destination (Join-Path $sharedGuardDir "SurroundSplitHost64.exe") -Force -ErrorAction SilentlyContinue
+        Copy-Item -Path $cfgDest -Destination (Join-Path $sharedGuardDir "config.ini") -Force -ErrorAction SilentlyContinue
+        & icacls.exe $sharedGuardDir /grant "Users:(OI)(CI)M" | Out-Null
+
+        $guardExe       = Join-Path $sharedGuardDir "SurroundSplitHost64.exe"
+        $guardAction    = New-ScheduledTaskAction -Execute $guardExe -Argument "--aster-monitor-guard" -WorkingDirectory $sharedGuardDir
+        $guardTrigger   = New-ScheduledTaskTrigger -AtLogOn
+        $guardPrincipal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
+        Register-ScheduledTask -TaskName "SurroundSplit_AsterGuard" -Action $guardAction -Trigger $guardTrigger -Principal $guardPrincipal -Settings $settings -Force | Out-Null
+
+        Write-Host "[OK] Registered auto-start Scheduled Task '$TaskName' + ASTER Multi-Workplace Monitor Wake Guard." -ForegroundColor Green
     }
 
     $hostExe = Join-Path $InstallDir "SurroundSplitHost64.exe"
@@ -442,6 +482,8 @@ function Uninstall-SurroundSplit {
 
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName "SurroundSplit_AsterGuard" -Confirm:$false -ErrorAction SilentlyContinue
+    Remove-Item -Path (Join-Path $env:ProgramData "SurroundSplit") -Recurse -Force -ErrorAction SilentlyContinue
 
     if ($RestoreNvSmartMaxOnUninstall) {
         Restore-NvSmartMax
@@ -462,7 +504,7 @@ function Uninstall-SurroundSplit {
 
 function Show-Status {
     Write-Host ""
-    Write-Host "=== SurroundSplit v2.4.3 Status ===" -ForegroundColor Cyan
+    Write-Host "=== SurroundSplit v2.5.0 Status ===" -ForegroundColor Cyan
     $procs = @(Get-Process -Name "SurroundSplitHost64", "SurroundSplitHost32" -ErrorAction SilentlyContinue)
     if ($procs.Count -gt 0) {
         foreach ($p in $procs) {
@@ -479,7 +521,7 @@ function Show-Status {
 
     $cfgPath = Join-Path $InstallDir "config.ini"
     if (Test-Path $cfgPath) {
-        Write-Host ("  Config Summary  : Enabled={0}, Grid={1}, Max={2}, FS={3}, ZeroSpill={4}, FastTaskbar={5}, SnapKeys={6}, BezelFix={7}" -f `
+        Write-Host ("  Config Summary  : Enabled={0}, Grid={1}, Max={2}, FS={3}, ZeroSpill={4}, FastTaskbar={5}, SnapKeys={6}, BezelFix={7}, AsterWake={8}" -f `
             (Get-IniValue $cfgPath "Enabled" "1"),
             (Get-IniValue $cfgPath "GridColumns" "0"),
             (Get-IniValue $cfgPath "SplitMaximize" "1"),
@@ -487,7 +529,8 @@ function Show-Status {
             (Get-IniValue $cfgPath "ZeroSpillBorders" "1"),
             (Get-IniValue $cfgPath "FastTaskbar" "1"),
             (Get-IniValue $cfgPath "SnapHotkeys" "1"),
-            (Get-IniValue $cfgPath "AutoFixBezelSpawns" "1"))
+            (Get-IniValue $cfgPath "AutoFixBezelSpawns" "1"),
+            (Get-IniValue $cfgPath "AsterMonitorWake" "1"))
     }
     Write-Host ""
 }
@@ -496,7 +539,7 @@ function Open-SettingsGui {
     $hostExe = Join-Path $InstallDir "SurroundSplitHost64.exe"
     if (Test-Path $hostExe) {
         Start-Process -FilePath $hostExe -ArgumentList "--settings"
-        Write-Host "[OK] Opened SurroundSplit v2.4.3 Settings Dashboard & Live Monitor Map." -ForegroundColor Green
+        Write-Host "[OK] Opened SurroundSplit v2.5.0 Settings Dashboard & Live Monitor Map." -ForegroundColor Green
         return $true
     }
     return $false
@@ -531,7 +574,7 @@ function Invoke-ConfigureMenu {
         $modLabel  = switch ($smod) { "1" { "Shift" } "2" { "Ctrl" } "3" { "Alt" } default { "Disabled" } }
 
         Write-Host ""
-        Write-Host "=== SurroundSplit v2.4.3 Configuration ($cfgPath) ===" -ForegroundColor Cyan
+        Write-Host "=== SurroundSplit v2.5.0 Configuration ($cfgPath) ===" -ForegroundColor Cyan
         Write-Host "  [1] Master Enabled                         : $(if ($en -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [2] Surround Grid Layout                   : $gridLabel"
         Write-Host "  [3] Single-Monitor Maximize (WS_MAXIMIZE)  : $(if ($smax -eq '1') {'ON'} else {'OFF'})"
@@ -604,8 +647,12 @@ switch ($Action) {
         $lockedRemaining = @(Get-ChildItem -Path $InstallDir -Filter "*.old_*" -ErrorAction SilentlyContinue) +
                            @(Get-ChildItem -Path $InstallDir -Filter "SurroundSplit64_*.dll" -ErrorAction SilentlyContinue) +
                            @(Get-ChildItem -Path $InstallDir -Filter "SurroundSplit32_*.dll" -ErrorAction SilentlyContinue)
-        if ($lockedRemaining.Count -eq 0) {
-            Remove-Item -Path (Join-Path $InstallDir "state.ini") -Force -ErrorAction SilentlyContinue
+        $stPath = Join-Path $InstallDir "state.ini"
+        if (($lockedRemaining.Count -eq 0) -and (Test-Path $stPath)) {
+            $k32s = 'using System; using System.Runtime.InteropServices; public static class SSMIniL { [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern bool WritePrivateProfileString(string a, string k, string v, string f); }'
+            if (-not ("SSMIniL" -as [type])) { Add-Type -TypeDefinition $k32s -ErrorAction SilentlyContinue | Out-Null }
+            [SSMIniL]::WritePrivateProfileString("Internal", "ActiveDll64", $null, $stPath) | Out-Null
+            [SSMIniL]::WritePrivateProfileString("Internal", "ActiveDll32", $null, $stPath) | Out-Null
         }
         $cfgPath = Join-Path $InstallDir "config.ini"
         if ((Get-IniValue $cfgPath "AutoPatchNvSmartMax" "1") -eq "1") {
@@ -619,8 +666,8 @@ switch ($Action) {
     "Menu" {
         while ($true) {
             Show-Status
-            Write-Host "=== SurroundSplit v2.4.3 Manager ===" -ForegroundColor Cyan
-            Write-Host "  [1] Install / Update SurroundSplit v2.4.3 (Disable nvsmartmax + Build/Install + Auto-Start)"
+            Write-Host "=== SurroundSplit v2.5.0 Manager ===" -ForegroundColor Cyan
+            Write-Host "  [1] Install / Update SurroundSplit v2.5.0 (Disable nvsmartmax + Build/Install + Auto-Start)"
             Write-Host "  [2] Open Settings Dashboard & Live Monitor Map"
             Write-Host "  [3] Start / Restart SurroundSplit"
             Write-Host "  [4] Stop SurroundSplit"
