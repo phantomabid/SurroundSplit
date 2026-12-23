@@ -144,10 +144,12 @@ enum GuiCtrlId {
     IDC_EDT_BEZELGAP     = 2013,
     IDC_EDT_EXCLUDED        = 2014,
     IDC_CMB_TBANIM          = 2015,
+    IDC_CHK_ASTERWAKE    = 2016,
     IDC_BTN_SAVE         = 2020,
     IDC_BTN_GATHER       = 2021,
     IDC_BTN_FIXNV        = 2022,
-    IDC_BTN_CLOSE        = 2023
+    IDC_BTN_CLOSE        = 2023,
+    IDC_BTN_WAKEMON      = 2024
 };
 
 enum HotkeyId {
