@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    SurroundSplit v2.5.0 - Spanned Taskbar + Zero-Spill Per-Monitor Maximize, Fullscreen, Native Windows 11 Snap Integration, Tiling & Settings Dashboard for NVIDIA Surround on Windows 10/11.
+    SurroundSplit v2.5.6 - Spanned Taskbar + Zero-Spill Per-Monitor Maximize, Fullscreen, Native Windows 11 Snap Integration, Tiling & Settings Dashboard for NVIDIA Surround on Windows 10/11.
 
 .DESCRIPTION
     All-in-one installer, compiler, NVIDIA nvsmartmax patcher, GUI/CLI configurator, and uninstaller.
@@ -14,7 +14,7 @@ param(
     [ValidateSet("Menu", "Install", "Uninstall", "Start", "Stop", "Restart", "Status", "Configure", "Gui", "DisableNvSmartMax", "RestoreNvSmartMax", "BuildOnly", "LogonStart")]
     [string]$Action = "Menu",
 
-    [string]$InstallDir = (Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) "SurroundSplit"),
+    [string]$InstallDir = (Join-Path $(if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } elseif ([Environment]::GetFolderPath('LocalApplicationData')) { [Environment]::GetFolderPath('LocalApplicationData') } else { $env:TEMP }) "SurroundSplit"),
     [switch]$SkipNvSmartMaxPatch,
     [switch]$RestoreNvSmartMaxOnUninstall,
     [switch]$ForceRebuild,
@@ -72,6 +72,8 @@ public static class SSMMsg {
 }
 
 function Stop-SurroundSplitProcesses {
+    Get-ScheduledTask -TaskName "SurroundSplit_AsterGuard*" -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+    Get-ScheduledTask -TaskName "SurroundSplit_AsterGuard*" -ErrorAction SilentlyContinue | Stop-ScheduledTask -ErrorAction SilentlyContinue
     foreach ($evName in @("Global\SurroundSplit_QuitAllEvent", "Local\SurroundSplit_QuitEvent")) {
         try {
             $ev = [System.Threading.EventWaitHandle]::OpenExisting($evName)
@@ -81,7 +83,8 @@ function Stop-SurroundSplitProcesses {
     }
     Start-Sleep -Milliseconds 450
     Stop-Process -Name "SurroundSplitMax", "SurroundSplitHost64", "SurroundSplitHost32" -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 250
+    & cmd.exe /c "taskkill.exe /F /IM SurroundSplitHost64.exe /IM SurroundSplitHost32.exe /T >nul 2>&1"
+    Start-Sleep -Milliseconds 300
 }
 
 function Get-NvDriverFolders {
@@ -207,14 +210,14 @@ function Build-SurroundSplitBinaries {
 
     $msvc = Find-MsvcToolchain
     if (-not $msvc) {
-        throw "Visual Studio C++ x64/x86 Build Tools not found. Install 'Desktop development with C++' in Visual Studio Build Tools, or download a pre-compiled release ZIP from GitHub Releases."
+        throw "Visual Studio C++ x64/x86 Build Tools not found. Install 'Desktop development with C++' in Visual Studio Build Tools."
     }
 
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     Copy-Item -Path $dllSrc -Destination (Join-Path $OutDir "SurroundSplitDll.cpp") -Force
     Copy-Item -Path $hostSrc -Destination (Join-Path $OutDir "SurroundSplitHost.cpp") -Force
 
-    Write-Host "[*] Compiling 64-bit & 32-bit SurroundSplit v2.5.0 native binaries with MSVC ($($msvc.VsPath))..." -ForegroundColor Cyan
+    Write-Host "[*] Compiling 64-bit & 32-bit SurroundSplit v2.5.6 native binaries with MSVC ($($msvc.VsPath))..." -ForegroundColor Cyan
     & cmd.exe /c "`"$($msvc.Vc64)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit64.dll && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost64.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED"
     & cmd.exe /c "`"$($msvc.Vc32)`" >nul && cd /d `"$OutDir`" && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 /LD SurroundSplitDll.cpp /Fe:SurroundSplit32.dll && cl.exe /nologo /utf-8 /O2 /MT /EHsc /W3 SurroundSplitHost.cpp /Fe:SurroundSplitHost32.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED"
 
@@ -345,7 +348,7 @@ function Install-SurroundSplit {
     $hasPrebuilt = (-not $ForceRebuild) -and (($BinNames | Where-Object { Test-Path (Join-Path $prebuiltDir $_) }).Count -eq 4)
 
     if ($hasPrebuilt) {
-        Write-Host "[*] Installing pre-compiled SurroundSplit v2.5.0 binaries from '$prebuiltDir'..." -ForegroundColor Cyan
+        Write-Host "[*] Installing pre-compiled SurroundSplit v2.5.6 binaries from '$prebuiltDir'..." -ForegroundColor Cyan
         foreach ($b in $BinNames) {
             Copy-Item -Path (Join-Path $prebuiltDir $b) -Destination (Join-Path $InstallDir $b) -Force
         }
@@ -353,8 +356,6 @@ function Install-SurroundSplit {
         Build-SurroundSplitBinaries -OutDir $InstallDir
     }
 
-    # If a previous pinned hook DLL is still mapped in open processes during a live mid-session upgrade,
-    # stage a uniquely named DLL in state.ini so Windows loads the new v2.0 hook immediately into all open apps.
     $stateIni = Join-Path $InstallDir "state.ini"
     $lockedOld = @(Get-ChildItem -Path $InstallDir -Filter "*.old_*" -ErrorAction SilentlyContinue)
     $lockedStamped = @(Get-ChildItem -Path $InstallDir -Filter "SurroundSplit64_*.dll" -ErrorAction SilentlyContinue) +
@@ -365,7 +366,7 @@ function Install-SurroundSplit {
         Copy-Item -Path (Join-Path $InstallDir "SurroundSplit64.dll") -Destination (Join-Path $InstallDir $s64) -Force
         Copy-Item -Path (Join-Path $InstallDir "SurroundSplit32.dll") -Destination (Join-Path $InstallDir $s32) -Force
         if (-not (Test-Path $stateIni)) {
-            Set-Content -Path $stateIni -Value "[Internal]\r\nActiveDll64=$s64\r\nActiveDll32=$s32\r\n" -Encoding Unicode
+            Set-Content -Path $stateIni -Value "[Internal]`r`nActiveDll64=$s64`r`nActiveDll32=$s32`r`n" -Encoding Unicode
         } else {
             $k32s = @"
 using System;
@@ -408,15 +409,14 @@ public static class SSMIni {
         }
     } else {
         Repair-IniBomAndDuplicateSections -Path $cfgDest
-        # Ensure keys exist with defaults on upgrade
         foreach ($pair in @(
             @{K="BezelGapPx"; V="0"},
             @{K="AutoFixBezelSpawns"; V="1"},
             @{K="FastTaskbar"; V="1"},
-        @{K="TaskbarAnimMs"; V="95"},
-            @{K="SnapHotkeys"; V="1"},
+            @{K="TaskbarAnimMs"; V="95"},
             @{K="AsterMonitorWake"; V="1"},
-            @{K="AsterWakeTargetHz"; V="0"}
+            @{K="AsterWakeTargetHz"; V="0"},
+            @{K="SnapHotkeys"; V="1"}
         )) {
             if ((Get-IniValue -Path $cfgDest -Key $pair.K -Default "__MISSING__") -eq "__MISSING__") {
                 Set-IniValue -Path $cfgDest -Key $pair.K -Value $pair.V
@@ -428,25 +428,51 @@ public static class SSMIni {
     }
 
     if (-not $NoAutoStart) {
-        $installedPs1 = Join-Path $InstallDir "SurroundSplit.ps1"
-        $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -File `"$installedPs1`" -Action LogonStart -InstallDir `"$InstallDir`""
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-        $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
-        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+        $hostExeTask = Join-Path $InstallDir "SurroundSplitHost64.exe"
+        $fullCurrentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        if (-not $fullCurrentUser) {
+            $fullCurrentUser = if ($env:USERDOMAIN) { "$($env:USERDOMAIN)\$($env:USERNAME)" } else { $env:USERNAME }
+        }
+        $action      = New-ScheduledTaskAction -Execute $hostExeTask -WorkingDirectory $InstallDir
+        $trigAny     = New-ScheduledTaskTrigger -AtLogOn
+        $trigUser    = New-ScheduledTaskTrigger -AtLogOn -User $fullCurrentUser
+        $trigDelayed = New-ScheduledTaskTrigger -AtLogOn -User $fullCurrentUser
+        $trigDelayed.Delay = "PT8S"
+        $principal   = New-ScheduledTaskPrincipal -UserId $fullCurrentUser -LogonType Interactive -RunLevel Highest
+        $settings    = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($trigAny, $trigUser, $trigDelayed) -Principal $principal -Settings $settings -Force | Out-Null
+
+        $runRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+        if (-not (Test-Path $runRegPath)) { New-Item -Path $runRegPath -Force | Out-Null }
+        Set-ItemProperty -Path $runRegPath -Name "SurroundSplit" -Value "`"$hostExeTask`" --autostart" -Type String
+
+        # Stage shared ASTER multi-workplace helper in ProgramData & start immediately across ALL active sessions
+        Stop-SurroundSplitProcesses
         $sharedGuardDir = Join-Path $env:ProgramData "SurroundSplit"
         New-Item -ItemType Directory -Path $sharedGuardDir -Force | Out-Null
-        Copy-Item -Path (Join-Path $InstallDir "SurroundSplitHost64.exe") -Destination (Join-Path $sharedGuardDir "SurroundSplitHost64.exe") -Force -ErrorAction SilentlyContinue
-        Copy-Item -Path $cfgDest -Destination (Join-Path $sharedGuardDir "config.ini") -Force -ErrorAction SilentlyContinue
+        Clear-UnusedStampedDlls -Dir $sharedGuardDir
+        $sharedGuardExe = Join-Path $sharedGuardDir "SurroundSplitHost64.exe"
+        if (Test-Path $sharedGuardExe) {
+            Move-Item -Path $sharedGuardExe -Destination "$sharedGuardExe.old_$stamp" -Force -ErrorAction SilentlyContinue
+        }
+        Clear-UnusedStampedDlls -Dir $sharedGuardDir
+        Copy-Item -Path (Join-Path $InstallDir "SurroundSplitHost64.exe") -Destination $sharedGuardExe -Force
+        Copy-Item -Path $cfgDest -Destination (Join-Path $sharedGuardDir "config.ini") -Force
         & icacls.exe $sharedGuardDir /grant "Users:(OI)(CI)M" | Out-Null
 
         $guardExe       = Join-Path $sharedGuardDir "SurroundSplitHost64.exe"
         $guardAction    = New-ScheduledTaskAction -Execute $guardExe -Argument "--aster-monitor-guard" -WorkingDirectory $sharedGuardDir
-        $guardTrigger   = New-ScheduledTaskTrigger -AtLogOn
-        $guardPrincipal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
-        Register-ScheduledTask -TaskName "SurroundSplit_AsterGuard" -Action $guardAction -Trigger $guardTrigger -Principal $guardPrincipal -Settings $settings -Force | Out-Null
-
-        Write-Host "[OK] Registered auto-start Scheduled Task '$TaskName' + ASTER Multi-Workplace Monitor Wake Guard." -ForegroundColor Green
+        $guardTriggers  = @( (New-ScheduledTaskTrigger -AtLogOn) )
+        try {
+            $guardTriggers += (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2))
+        } catch {
+            try {
+                $guardTriggers += (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2) -RepetitionDuration (New-TimeSpan -Days 30))
+            } catch {}
+        }
+        $guardPrincipal = New-ScheduledTaskPrincipal -GroupId "S-1-5-32-545" -RunLevel Limited
+        $guardSettings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel
+        Register-ScheduledTask -TaskName "SurroundSplit_AsterGuard" -Action $guardAction -Trigger $guardTriggers -Principal $guardPrincipal -Settings $guardSettings -Force | Out-Null
     }
 
     $hostExe = Join-Path $InstallDir "SurroundSplitHost64.exe"
@@ -455,7 +481,42 @@ public static class SSMIni {
     } else {
         Start-Process -FilePath $hostExe
     }
-    Start-Sleep -Milliseconds 500
+    Start-Sleep -Milliseconds 450
+
+    if (-not $NoAutoStart) {
+        $sharedGuardDir = Join-Path $env:ProgramData "SurroundSplit"
+        $guardExe       = Join-Path $sharedGuardDir "SurroundSplitHost64.exe"
+        $curSid = (Get-Process -Id $PID).SessionId
+        $seenUsers = @{}
+        foreach ($exp in @(Get-CimInstance Win32_Process -Filter "Name = 'explorer.exe'" -ErrorAction SilentlyContinue)) {
+            if ($exp.SessionId -ne $curSid -and $exp.SessionId -gt 0) {
+                $own = Invoke-CimMethod -InputObject $exp -MethodName GetOwner -ErrorAction SilentlyContinue
+                if ($own -and $own.User) {
+                    $fullUser = if ($own.Domain) { "$($own.Domain)\$($own.User)" } else { $own.User }
+                    if (-not $seenUsers.ContainsKey($fullUser)) {
+                        $seenUsers[$fullUser] = $exp.SessionId
+                        $perUserTask = "SurroundSplit_AsterGuard_S$($exp.SessionId)"
+                        $uAct  = New-ScheduledTaskAction -Execute $guardExe -Argument "--aster-monitor-guard" -WorkingDirectory $sharedGuardDir
+                        $uTrig = New-ScheduledTaskTrigger -AtLogOn -User $fullUser
+                        $uSet  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel
+                        foreach ($rl in @("Limited", "Highest")) {
+                            try {
+                                $uPrin = New-ScheduledTaskPrincipal -UserId $fullUser -LogonType Interactive -RunLevel $rl
+                                Register-ScheduledTask -TaskName $perUserTask -Action $uAct -Trigger $uTrig -Principal $uPrin -Settings $uSet -Force -ErrorAction Stop | Out-Null
+                                Start-ScheduledTask -TaskName $perUserTask -ErrorAction Stop
+                                Write-Host "[OK] Immediately launched ASTER Workplace Helper inside Session $($exp.SessionId) ($fullUser)." -ForegroundColor Green
+                                break
+                            } catch {}
+                        }
+                    }
+                }
+            }
+        }
+        Start-ScheduledTask -TaskName "SurroundSplit_AsterGuard" -ErrorAction SilentlyContinue
+        Write-Host "[OK] Registered & started '$TaskName' (Session 1 WDDM Master) + 'SurroundSplit_AsterGuard'." -ForegroundColor Green
+    }
+
+    Start-Sleep -Milliseconds 450
     Show-Status
 }
 
@@ -480,8 +541,10 @@ function Uninstall-SurroundSplit {
         Set-ItemProperty -Path "HKCU:\Control Panel\Mouse" -Name "MouseHoverTime" -Value "$origHover" -ErrorAction SilentlyContinue
     }
 
+    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "SurroundSplit" -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    Get-ScheduledTask -TaskName "SurroundSplit_AsterGuard*" -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName "SurroundSplit_AsterGuard" -Confirm:$false -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $env:ProgramData "SurroundSplit") -Recurse -Force -ErrorAction SilentlyContinue
 
@@ -504,30 +567,35 @@ function Uninstall-SurroundSplit {
 
 function Show-Status {
     Write-Host ""
-    Write-Host "=== SurroundSplit v2.5.0 Status ===" -ForegroundColor Cyan
+    Write-Host "=== SurroundSplit v2.5.6 Status ===" -ForegroundColor Cyan
     $procs = @(Get-Process -Name "SurroundSplitHost64", "SurroundSplitHost32" -ErrorAction SilentlyContinue)
     if ($procs.Count -gt 0) {
         foreach ($p in $procs) {
-            Write-Host ("  Running Process : {0} (PID {1})" -f $p.ProcessName, $p.Id) -ForegroundColor Green
+            Write-Host ("  Running Process : {0} (PID {1}, Session {2})" -f $p.ProcessName, $p.Id, $p.SessionId) -ForegroundColor Green
         }
     } else {
         Write-Host "  Running Process : Stopped" -ForegroundColor Yellow
     }
 
     $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    Write-Host ("  Auto-Start Task : {0}" -f ($(if ($task) { "$TaskName ($($task.State))" } else { "Not registered" })))
+    $asterSvc = Get-ScheduledTask -TaskName "SurroundSplit_AsterGuard" -ErrorAction SilentlyContinue
+    $runVal = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "SurroundSplit" -ErrorAction SilentlyContinue).SurroundSplit
+    Write-Host ("  Auto-Start Task : {0}" -f ($(if ($task) { "$TaskName ($($task.State), Direct Native Exe)" } else { "Not registered" })))
+    Write-Host ("  Explorer RunKey : {0}" -f ($(if ($runVal) { "Registered (--autostart -> Elevated Task)" } else { "Not set" })))
+    Write-Host ("  ASTER Wake Svc  : {0}" -f ($(if ($asterSvc) { "SurroundSplit_AsterGuard ($($asterSvc.State))" } else { "Not registered" })))
     Write-Host ("  NVIDIA SmartMax : {0}" -f ($(if (Test-NvSmartMaxActive) { "ACTIVE (Confine Taskbar bug present)" } else { "Disabled (*.bak) - Spanned Taskbar unlocked" })))
     Write-Host ("  Install Folder  : {0}" -f $InstallDir)
 
     $cfgPath = Join-Path $InstallDir "config.ini"
     if (Test-Path $cfgPath) {
-        Write-Host ("  Config Summary  : Enabled={0}, Grid={1}, Max={2}, FS={3}, ZeroSpill={4}, FastTaskbar={5}, SnapKeys={6}, BezelFix={7}, AsterWake={8}" -f `
+        Write-Host ("  Config Summary  : Enabled={0}, Grid={1}, Max={2}, FS={3}, ZeroSpill={4}, FastTaskbar={5} ({6}ms), SnapKeys={7}, BezelFix={8}, AsterWake={9}" -f `
             (Get-IniValue $cfgPath "Enabled" "1"),
             (Get-IniValue $cfgPath "GridColumns" "0"),
             (Get-IniValue $cfgPath "SplitMaximize" "1"),
             (Get-IniValue $cfgPath "SplitFullscreen" "1"),
             (Get-IniValue $cfgPath "ZeroSpillBorders" "1"),
             (Get-IniValue $cfgPath "FastTaskbar" "1"),
+            (Get-IniValue $cfgPath "TaskbarAnimMs" "95"),
             (Get-IniValue $cfgPath "SnapHotkeys" "1"),
             (Get-IniValue $cfgPath "AutoFixBezelSpawns" "1"),
             (Get-IniValue $cfgPath "AsterMonitorWake" "1"))
@@ -539,7 +607,7 @@ function Open-SettingsGui {
     $hostExe = Join-Path $InstallDir "SurroundSplitHost64.exe"
     if (Test-Path $hostExe) {
         Start-Process -FilePath $hostExe -ArgumentList "--settings"
-        Write-Host "[OK] Opened SurroundSplit v2.5.0 Settings Dashboard & Live Monitor Map." -ForegroundColor Green
+        Write-Host "[OK] Opened SurroundSplit v2.5.6 Settings Dashboard & Live Monitor Map." -ForegroundColor Green
         return $true
     }
     return $false
@@ -574,7 +642,7 @@ function Invoke-ConfigureMenu {
         $modLabel  = switch ($smod) { "1" { "Shift" } "2" { "Ctrl" } "3" { "Alt" } default { "Disabled" } }
 
         Write-Host ""
-        Write-Host "=== SurroundSplit v2.5.0 Configuration ($cfgPath) ===" -ForegroundColor Cyan
+        Write-Host "=== SurroundSplit v2.5.6 Configuration ($cfgPath) ===" -ForegroundColor Cyan
         Write-Host "  [1] Master Enabled                         : $(if ($en -eq '1') {'ON'} else {'OFF'})"
         Write-Host "  [2] Surround Grid Layout                   : $gridLabel"
         Write-Host "  [3] Single-Monitor Maximize (WS_MAXIMIZE)  : $(if ($smax -eq '1') {'ON'} else {'OFF'})"
@@ -628,6 +696,8 @@ switch ($Action) {
     "Gui"               { if (-not (Open-SettingsGui)) { throw "SurroundSplit is not installed at '$InstallDir'. Run Install first." } }
     "Stop"              { Stop-SurroundSplitProcesses; Show-Status }
     "Start" {
+        Get-ScheduledTask -TaskName "SurroundSplit_AsterGuard*" -ErrorAction SilentlyContinue | Enable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+        Get-ScheduledTask -TaskName "SurroundSplit_AsterGuard*" -ErrorAction SilentlyContinue | Start-ScheduledTask -ErrorAction SilentlyContinue
         $exe = Join-Path $InstallDir "SurroundSplitHost64.exe"
         if (-not (Test-Path $exe)) { throw "SurroundSplit is not installed at '$InstallDir'. Run Install first." }
         Start-Process -FilePath $exe
@@ -636,6 +706,8 @@ switch ($Action) {
     }
     "Restart" {
         Stop-SurroundSplitProcesses
+        Get-ScheduledTask -TaskName "SurroundSplit_AsterGuard*" -ErrorAction SilentlyContinue | Enable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+        Get-ScheduledTask -TaskName "SurroundSplit_AsterGuard*" -ErrorAction SilentlyContinue | Start-ScheduledTask -ErrorAction SilentlyContinue
         $exe = Join-Path $InstallDir "SurroundSplitHost64.exe"
         if (-not (Test-Path $exe)) { throw "SurroundSplit is not installed at '$InstallDir'. Run Install first." }
         Start-Process -FilePath $exe
@@ -660,14 +732,16 @@ switch ($Action) {
                 Disable-NvSmartMax -Quiet
             }
         }
+        Get-ScheduledTask -TaskName "SurroundSplit_AsterGuard*" -ErrorAction SilentlyContinue | Enable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+        Get-ScheduledTask -TaskName "SurroundSplit_AsterGuard*" -ErrorAction SilentlyContinue | Start-ScheduledTask -ErrorAction SilentlyContinue
         $exe = Join-Path $InstallDir "SurroundSplitHost64.exe"
         if (Test-Path $exe) { Start-Process -FilePath $exe }
     }
     "Menu" {
         while ($true) {
             Show-Status
-            Write-Host "=== SurroundSplit v2.5.0 Manager ===" -ForegroundColor Cyan
-            Write-Host "  [1] Install / Update SurroundSplit v2.5.0 (Disable nvsmartmax + Build/Install + Auto-Start)"
+            Write-Host "=== SurroundSplit v2.5.6 Manager ===" -ForegroundColor Cyan
+            Write-Host "  [1] Install / Update SurroundSplit v2.5.6 (Disable nvsmartmax + Build/Install + Auto-Start)"
             Write-Host "  [2] Open Settings Dashboard & Live Monitor Map"
             Write-Host "  [3] Start / Restart SurroundSplit"
             Write-Host "  [4] Stop SurroundSplit"
