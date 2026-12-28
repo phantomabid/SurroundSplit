@@ -6,6 +6,7 @@
 #include <dwmapi.h>
 #include <wchar.h>
 #include <stdlib.h>
+#include <tlhelp32.h>
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -346,8 +347,8 @@ static void UpdateTrayIcon() {
     if (!g_hTrayWnd) return;
     if (g_hcfg.trayIcon) {
         wcscpy_s(g_nid.szTip, g_hcfg.enabled
-            ? L"SurroundSplit v2.5.6 (Active - Double-click for Settings)"
-            : L"SurroundSplit v2.5.6 (Paused - Double-click for Settings)");
+            ? L"SurroundSplit v2.5.8 (Active - Double-click for Settings)"
+            : L"SurroundSplit v2.5.8 (Paused - Double-click for Settings)");
         if (!g_trayAdded) {
             g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &g_nid) == TRUE);
         } else {
@@ -511,6 +512,20 @@ static bool IsHostBorderlessFullscreen(HWND hwnd, const RECT& rc, const MONITORI
     return (!hasThickCaption) || exactTopBottom;
 }
 
+static bool HostUsesDwmNativeFrameInset(HWND hwnd) {
+    if (!hwnd) return false;
+    wchar_t cls[64];
+    cls[0] = L'\0';
+    if (GetClassNameW(hwnd, cls, 64) > 0) {
+        if (_wcsicmp(cls, L"WinUIDesktopWin32WindowClass") == 0 ||
+            _wcsicmp(cls, L"ApplicationFrameWindow") == 0 ||
+            _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void ApplyHostCleanSnapStyle(HWND hwnd, bool clean) {
     bool isPinned = (GetPropW(hwnd, L"SSM_PinnedTop") != NULL);
     if (clean && g_hcfg.zeroSpillBorders) {
@@ -659,8 +674,9 @@ static void HandleUniversalSpanToggle() {
             int col = (saved >= 1 && (int)saved <= cols) ? (int)(saved - 1) : 0;
             RECT cw;
             GetHostColWorkRect(full, cols, col, cw);
-            int colX = g_hcfg.zeroSpillBorders ? cw.left : (cw.left - fx);
-            int colW = g_hcfg.zeroSpillBorders ? (cw.right - cw.left) : ((cw.right - cw.left) + fx * 2);
+            bool zeroTrim = g_hcfg.zeroSpillBorders && !HostUsesDwmNativeFrameInset(fg);
+            int colX = zeroTrim ? cw.left : (cw.left - fx);
+            int colW = zeroTrim ? (cw.right - cw.left) : ((cw.right - cw.left) + fx * 2);
             SetWindowPos(fg, NULL, colX, cw.top - fy, colW, (cw.bottom - cw.top) + fy * 2, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         } else {
             int col = HostXToCol(rc.left + (rc.right - rc.left) / 2, full, cols);
@@ -668,8 +684,9 @@ static void HandleUniversalSpanToggle() {
             SetPropW(fg, L"SSM_SpanMax", (HANDLE)1);
             RECT fw;
             GetHostFullWorkRect(full, fw);
-            int spanX = g_hcfg.zeroSpillBorders ? fw.left : (fw.left - fx);
-            int spanW = g_hcfg.zeroSpillBorders ? (fw.right - fw.left) : ((fw.right - fw.left) + fx * 2);
+            bool zeroTrim = g_hcfg.zeroSpillBorders && !HostUsesDwmNativeFrameInset(fg);
+            int spanX = zeroTrim ? fw.left : (fw.left - fx);
+            int spanW = zeroTrim ? (fw.right - fw.left) : ((fw.right - fw.left) + fx * 2);
             SetWindowPos(
                 fg, NULL,
                 spanX,
@@ -758,8 +775,9 @@ static void HandleMoveColumnHotkey(int delta) {
         GetHostFramePadding(fg, fx, fy);
         RECT nw;
         GetHostColWorkRect(full, cols, nextCol, nw);
-        int maxX = g_hcfg.zeroSpillBorders ? nw.left : (nw.left - fx);
-        int maxW = g_hcfg.zeroSpillBorders ? (nw.right - nw.left) : ((nw.right - nw.left) + fx * 2);
+        bool zeroTrim = g_hcfg.zeroSpillBorders && !HostUsesDwmNativeFrameInset(fg);
+        int maxX = zeroTrim ? nw.left : (nw.left - fx);
+        int maxW = zeroTrim ? (nw.right - nw.left) : ((nw.right - nw.left) + fx * 2);
         SetWindowPos(fg, NULL, maxX, nw.top - fy, maxW, (nw.bottom - nw.top) + fy * 2, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     } else if (IsHostBorderlessFullscreen(fg, rc, full, cols) && w <= (colW + 16)) {
         RemovePropW(fg, L"SSM_SpanFS");
@@ -803,8 +821,9 @@ static void HandleMaximizeOrRestoreCol(bool maximize) {
             GetHostFramePadding(fg, fx, fy);
             RECT cw;
             GetHostColWorkRect(full, cols, col, cw);
-            int maxX = g_hcfg.zeroSpillBorders ? cw.left : (cw.left - fx);
-            int maxW = g_hcfg.zeroSpillBorders ? (cw.right - cw.left) : ((cw.right - cw.left) + fx * 2);
+            bool zeroTrim = g_hcfg.zeroSpillBorders && !HostUsesDwmNativeFrameInset(fg);
+            int maxX = zeroTrim ? cw.left : (cw.left - fx);
+            int maxW = zeroTrim ? (cw.right - cw.left) : ((cw.right - cw.left) + fx * 2);
             SetWindowPos(fg, NULL, maxX, cw.top - fy, maxW, (cw.bottom - cw.top) + fy * 2, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         } else {
             ShowWindow(fg, SW_MAXIMIZE);
@@ -1361,6 +1380,7 @@ static LUID           g_cachedSurroundAdapter           = { 0, 0 };
 static volatile LONG  g_asterWakeRunning                = 0;
 static volatile LONG  g_asterWakeRescan                 = 0;
 static volatile LONG  g_sawPhysicalUnplugSinceLastWake  = 1;
+static volatile LONG  g_pendingAsterWorkplaceStartHz    = 0;
 static volatile DWORD g_lastSuccessfulWakeDoneTick      = 0;
 static HANDLE         g_hGlobalQuitEvent                = NULL;
 static HANDLE         g_hRequestWakeEvent               = NULL;
@@ -1370,6 +1390,30 @@ static bool           g_isAsterGuardMode                = false;
 
 static bool SameAdapterLuid(const LUID& a, const LUID& b) {
     return (a.LowPart == b.LowPart && a.HighPart == b.HighPart);
+}
+
+static bool IsSecondarySessionAtLockScreen() {
+    DWORD mySid = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &mySid);
+    HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe;
+    ZeroMemory(&pe, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    bool foundLockScreen = false;
+    if (Process32FirstW(hSnap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"LogonUI.exe") == 0) {
+                DWORD sid = 0;
+                if (ProcessIdToSessionId(pe.th32ProcessID, &sid) && sid > 0 && sid != mySid) {
+                    foundLockScreen = true;
+                    break;
+                }
+            }
+        } while (Process32NextW(hSnap, &pe));
+    }
+    CloseHandle(hSnap);
+    return foundLockScreen;
 }
 
 static void InitSharedProgramDataPaths() {
@@ -2224,11 +2268,23 @@ static bool ApplyWddmSetDisplayConfigHz(int minSurroundW, DWORD desiredHz) {
 
             if (matchedTargets > 0) {
                 UINT32 fNoDb = SDC_APPLY | kSdcUseSupplied | kSdcVirtAll;
-                rV1Strict = SetDisplayConfig(np, pTry, nm, mTry, fNoDb);
-                if (rV1Strict != ERROR_SUCCESS) {
-                    rV1Allow = SetDisplayConfig(np, pTry, nm, mTry, fNoDb | SDC_ALLOW_CHANGES);
+                bool allActiveAvail = (np >= 2);
+                for (UINT32 i = 0; i < np; ++i) {
+                    if ((pTry[i].flags & DISPLAYCONFIG_PATH_ACTIVE) && !pTry[i].targetInfo.targetAvailable) {
+                        allActiveAvail = false;
+                        break;
+                    }
                 }
-                if (rV1Strict != ERROR_SUCCESS && rV1Allow != ERROR_SUCCESS) {
+                if (desiredHz > 62 && allActiveAvail) {
+                    rV1Save = SetDisplayConfig(np, pTry, nm, mTry, fNoDb | kSdcSaveDb);
+                }
+                if (rV1Save != ERROR_SUCCESS) {
+                    rV1Strict = SetDisplayConfig(np, pTry, nm, mTry, fNoDb);
+                    if (rV1Strict != ERROR_SUCCESS) {
+                        rV1Allow = SetDisplayConfig(np, pTry, nm, mTry, fNoDb | SDC_ALLOW_CHANGES);
+                    }
+                }
+                if (rV1Save != ERROR_SUCCESS && rV1Strict != ERROR_SUCCESS && rV1Allow != ERROR_SUCCESS) {
                     memcpy(pTry, basePaths, np * sizeof(DISPLAYCONFIG_PATH_INFO));
                     memcpy(mTry, baseModes, nm * sizeof(DISPLAYCONFIG_MODE_INFO));
                     for (UINT32 i = 0; i < np; ++i) {
@@ -2253,7 +2309,7 @@ static bool ApplyWddmSetDisplayConfigHz(int minSurroundW, DWORD desiredHz) {
                     }
                     rV1Keep = SetDisplayConfig(np, pTry, nm, mTry, fNoDb | SDC_ALLOW_CHANGES);
                 }
-                if (rV1Strict != ERROR_SUCCESS && rV1Allow != ERROR_SUCCESS && rV1Keep != ERROR_SUCCESS) {
+                if (rV1Save != ERROR_SUCCESS && rV1Strict != ERROR_SUCCESS && rV1Allow != ERROR_SUCCESS && rV1Keep != ERROR_SUCCESS) {
                     memcpy(pTry, basePaths, np * sizeof(DISPLAYCONFIG_PATH_INFO));
                     memcpy(mTry, baseModes, nm * sizeof(DISPLAYCONFIG_MODE_INFO));
                     for (UINT32 i = 0; i < np; ++i) {
@@ -2399,7 +2455,7 @@ static bool HoldAt60HzStabilizingHpdBounces(const wchar_t* stateIni, int minSurr
     return true;
 }
 
-static int RunWorkplace1WddmWakeSequence(const wchar_t* iniPath, const wchar_t* stateIni, bool isManual) {
+static int RunWorkplace1WddmWakeSequence(const wchar_t* iniPath, const wchar_t* stateIni, bool isManual, bool fastHighHzOnly) {
     if (g_isAsterGuardMode) return 0;
     AttachCurrentThreadToInputDesktop();
 
@@ -2416,6 +2472,7 @@ static int RunWorkplace1WddmWakeSequence(const wchar_t* iniPath, const wchar_t* 
     }
     if (snap.availNonSurroundCount == 0) {
         InterlockedExchange(&g_sawPhysicalUnplugSinceLastWake, 1);
+        InterlockedExchange(&g_pendingAsterWorkplaceStartHz, 0);
         AppendAsterWakeLog(L"[Workplace1] Non-Surround target is unplugged (avail=0); skipping mode switch to preserve ASTER VidPN");
         return 0;
     }
@@ -2437,13 +2494,76 @@ static int RunWorkplace1WddmWakeSequence(const wchar_t* iniPath, const wchar_t* 
     DWORD liveHz = (snap.activeNonSurroundCount > 0) ? snap.activeHz : 0;
     DWORD restoreHz = LookupBestRestoreHzForWddmTarget(stateIni, targetId, w, h, liveHz, forcedTargetHz);
 
+    // If target is physically connected (avail=1) but inactive (active=0), ibik ASTER may still be spinning up
+    // Workplace 2's session & Lock Screen. Probe reactivation once; if mutenx.sys holds the path inactive until
+    // Session 2 starts, arm g_pendingAsterWorkplaceStartHz instead of blinking Workplace 1 repeatedly.
+    if (!isManual && snap.activeNonSurroundCount == 0) {
+        InvokeWddmHzOnGuiThread(minSurroundW, 60);
+        Sleep(300);
+        WddmNonSurroundSnapshot probeSnap;
+        if (InspectWddmNonSurroundState(stateIni, minSurroundW, probeSnap, false)) {
+            if (probeSnap.availNonSurroundCount == 0) {
+                InterlockedExchange(&g_sawPhysicalUnplugSinceLastWake, 1);
+                return 0;
+            }
+            if (probeSnap.activeNonSurroundCount == 0) {
+                InterlockedExchange(&g_pendingAsterWorkplaceStartHz, 1);
+                InterlockedExchange(&g_sawPhysicalUnplugSinceLastWake, 1);
+                AppendAsterWakeLog(L"[Workplace1] Target 0x%X (avail=1, active=0) awaiting ASTER Workplace 2 Lock Screen activation; armed %luHz upgrade",
+                                   targetId, (unsigned long)restoreHz);
+                return 0;
+            }
+            snap   = probeSnap;
+            liveHz = snap.activeHz;
+        }
+    }
+
+    // Fast single-step 60Hz -> 240Hz upgrade when Workplace 2 boots or starts its Windows Lock Screen at 60Hz
+    bool pendingAsterStart = (InterlockedCompareExchange(&g_pendingAsterWorkplaceStartHz, 1, 1) != 0);
+    if ((fastHighHzOnly || pendingAsterStart) && !isManual && snap.activeNonSurroundCount > 0 && restoreHz > 62) {
+        if (liveHz + 2 >= restoreHz) {
+            InterlockedExchange(&g_pendingAsterWorkplaceStartHz, 0);
+            InterlockedExchange(&g_sawPhysicalUnplugSinceLastWake, 0);
+            g_lastSuccessfulWakeDoneTick = GetTickCount();
+            return 1;
+        }
+        AppendAsterWakeLog(L"[Workplace1] Fast-upgrading Workplace 2 target 0x%X (%lux%lu) from %luHz -> %luHz",
+                           targetId, (unsigned long)w, (unsigned long)h, (unsigned long)liveHz, (unsigned long)restoreHz);
+        bool okFast = InvokeWddmHzOnGuiThread(minSurroundW, restoreHz);
+        if (!okFast && restoreHz > 144) {
+            if (InvokeWddmHzOnGuiThread(minSurroundW, 144)) { restoreHz = 144; okFast = true; }
+            else if (InvokeWddmHzOnGuiThread(minSurroundW, 120)) { restoreHz = 120; okFast = true; }
+        }
+        NotifySecondaryWorkplacesToRepaint();
+        Sleep(1100);
+        WddmNonSurroundSnapshot fastVerify;
+        if (InspectWddmNonSurroundState(stateIni, minSurroundW, fastVerify, false)) {
+            if (fastVerify.availNonSurroundCount == 0) {
+                InterlockedExchange(&g_sawPhysicalUnplugSinceLastWake, 1);
+                return 0;
+            }
+            if (okFast && fastVerify.activeNonSurroundCount > 0 && fastVerify.activeHz + 2 >= restoreHz) {
+                InterlockedExchange(&g_pendingAsterWorkplaceStartHz, 0);
+                InterlockedExchange(&g_sawPhysicalUnplugSinceLastWake, 0);
+                g_lastSuccessfulWakeDoneTick = GetTickCount();
+                AppendAsterWakeLog(L"[Workplace1] Fast-upgrade verified target 0x%X active=%d live=%luHz (%u/%u)",
+                                   targetId, fastVerify.activeNonSurroundCount, (unsigned long)fastVerify.activeHz,
+                                   fastVerify.activeNum, fastVerify.activeDen);
+                return 1;
+            }
+            AppendAsterWakeLog(L"[Workplace1] Fast %luHz switch did not lock (active=%d, live=%luHz); falling back to 60Hz->%luHz handshake",
+                               (unsigned long)restoreHz, fastVerify.activeNonSurroundCount, (unsigned long)fastVerify.activeHz,
+                               (unsigned long)restoreHz);
+        }
+    }
+
     AppendAsterWakeLog(L"[Workplace1] Starting WDDM wake on target 0x%X (%lux%lu, active=%d, live=%luHz, restore=%luHz, manual=%d)",
                        targetId, (unsigned long)w, (unsigned long)h, snap.activeNonSurroundCount,
                        (unsigned long)liveHz, (unsigned long)restoreHz, isManual ? 1 : 0);
 
     // If already active at <= 62 Hz (e.g. manual Win+Alt+R on a dark 60 Hz link), pulse a distinct refresh rate
     // first so nvlddmkm.sys executes a full DisplayPort/HDMI link-training transition into 60.000 Hz.
-    if (snap.activeNonSurroundCount > 0 && liveHz > 0 && liveHz <= 62) {
+    if (isManual && snap.activeNonSurroundCount > 0 && liveHz > 0 && liveHz <= 62) {
         bool pulsed = InvokeWddmHzOnGuiThread(minSurroundW, 50);
         if (!pulsed) {
             DWORD altPulse = (restoreHz > 62) ? ((restoreHz >= 120) ? 120u : restoreHz) : 75u;
@@ -2467,6 +2587,7 @@ static int RunWorkplace1WddmWakeSequence(const wchar_t* iniPath, const wchar_t* 
     NotifySecondaryWorkplacesToRepaint();
 
     if (restoreHz <= 60) {
+        InterlockedExchange(&g_pendingAsterWorkplaceStartHz, 0);
         InterlockedExchange(&g_sawPhysicalUnplugSinceLastWake, 0);
         g_lastSuccessfulWakeDoneTick = GetTickCount();
         return 1;
@@ -2484,17 +2605,12 @@ static int RunWorkplace1WddmWakeSequence(const wchar_t* iniPath, const wchar_t* 
         return 0;
     }
 
-    // Clear physical-unplug latch right before Stage 2 so any post-240Hz DisplayPort HDAudio ELD reset
-    // (typically 2-6s after timing switch) does not self-retrigger a second wake loop.
-    InterlockedExchange(&g_sawPhysicalUnplugSinceLastWake, 0);
-
     bool okHi = InvokeWddmHzOnGuiThread(minSurroundW, restoreHz);
     if (!okHi && restoreHz > 144) {
         // Fallback if monitor was moved to an HDMI port limited to 144 Hz or 120 Hz
         if (InvokeWddmHzOnGuiThread(minSurroundW, 144)) { restoreHz = 144; okHi = true; }
         else if (InvokeWddmHzOnGuiThread(minSurroundW, 120)) { restoreHz = 120; okHi = true; }
     }
-    g_lastSuccessfulWakeDoneTick = GetTickCount();
     NotifySecondaryWorkplacesToRepaint();
     AppendAsterWakeLog(L"[Workplace1] Stage2 restore %luHz on target 0x%X -> ok=%d",
                        (unsigned long)restoreHz, targetId, okHi ? 1 : 0);
@@ -2504,24 +2620,37 @@ static int RunWorkplace1WddmWakeSequence(const wchar_t* iniPath, const wchar_t* 
     if (InspectWddmNonSurroundState(stateIni, minSurroundW, verifySnap, false) && verifySnap.availNonSurroundCount > 0) {
         if (okHi && (verifySnap.activeNonSurroundCount == 0 || verifySnap.activeHz + 2 < restoreHz)) {
             bool okRetry = InvokeWddmHzOnGuiThread(minSurroundW, restoreHz);
-            g_lastSuccessfulWakeDoneTick = GetTickCount();
             NotifySecondaryWorkplacesToRepaint();
             AppendAsterWakeLog(L"[Workplace1] Stage3 verify-retry %luHz (live=%luHz) -> ok=%d",
                                (unsigned long)restoreHz, (unsigned long)verifySnap.activeHz, okRetry ? 1 : 0);
-        } else {
+            Sleep(400);
+            InspectWddmNonSurroundState(stateIni, minSurroundW, verifySnap, false);
+        }
+        if (verifySnap.activeNonSurroundCount > 0 && (restoreHz <= 62 || verifySnap.activeHz + 2 >= restoreHz)) {
+            InterlockedExchange(&g_pendingAsterWorkplaceStartHz, 0);
+            InterlockedExchange(&g_sawPhysicalUnplugSinceLastWake, 0);
+            g_lastSuccessfulWakeDoneTick = GetTickCount();
             AppendAsterWakeLog(L"[Workplace1] Verified target 0x%X active=%d live=%luHz (%u/%u)",
                                targetId, verifySnap.activeNonSurroundCount, (unsigned long)verifySnap.activeHz,
                                verifySnap.activeNum, verifySnap.activeDen);
+        } else {
+            InterlockedExchange(&g_pendingAsterWorkplaceStartHz, 1);
+            AppendAsterWakeLog(L"[Workplace1] Target 0x%X still awaiting high-Hz lock (active=%d, live=%luHz); keeping Workplace 2 watch armed",
+                               targetId, verifySnap.activeNonSurroundCount, (unsigned long)verifySnap.activeHz);
         }
     }
     return 1;
 }
 
 static DWORD WINAPI AsterWakeThreadProc(LPVOID lpParam) {
-    bool isManual = (lpParam != NULL);
+    ULONG_PTR wakeMode  = (ULONG_PTR)lpParam;
+    bool isManual       = (wakeMode == 1);
+    bool fastHighHzOnly = (wakeMode == 2);
     InterlockedExchange(&g_asterWakeRescan, 0);
     if (isManual) {
         Sleep(80);
+    } else if (fastHighHzOnly) {
+        Sleep(1200);
     } else {
         Sleep(950);
         for (int b = 0; b < 2; ++b) {
@@ -2532,13 +2661,13 @@ static DWORD WINAPI AsterWakeThreadProc(LPVOID lpParam) {
             }
         }
     }
-    RunWorkplace1WddmWakeSequence(g_iniPath, g_stateIniPath, isManual);
+    RunWorkplace1WddmWakeSequence(g_iniPath, g_stateIniPath, isManual, fastHighHzOnly);
     InterlockedExchange(&g_asterWakeRescan, 0);
     InterlockedExchange(&g_asterWakeRunning, 0);
     return 0;
 }
 
-static void TriggerAsterMonitorWake(bool isManual, const wchar_t* sourceTag = L"Manual") {
+static void TriggerAsterMonitorWake(bool isManual, const wchar_t* sourceTag = L"Manual", bool fastHighHzOnly = false) {
     if (!isManual && (!g_hcfg.enabled || !g_hcfg.asterMonitorWake)) return;
 
     if (g_isAsterGuardMode) {
@@ -2549,7 +2678,7 @@ static void TriggerAsterMonitorWake(bool isManual, const wchar_t* sourceTag = L"
         return;
     }
 
-    if (!isManual) {
+    if (!isManual && !fastHighHzOnly) {
         bool sawUnplug = (InterlockedCompareExchange(&g_sawPhysicalUnplugSinceLastWake, 1, 1) != 0);
         DWORD doneTick = g_lastSuccessfulWakeDoneTick;
         DWORD elapsed  = (doneTick != 0) ? (GetTickCount() - doneTick) : 0xFFFFFFFFu;
@@ -2560,12 +2689,14 @@ static void TriggerAsterMonitorWake(bool isManual, const wchar_t* sourceTag = L"
         }
     }
 
-    AppendAsterWakeLog(L"[Wake] TriggerAsterMonitorWake manual=%d src=%s", isManual ? 1 : 0, sourceTag ? sourceTag : L"Auto");
+    AppendAsterWakeLog(L"[Wake] TriggerAsterMonitorWake manual=%d fast=%d src=%s",
+                       isManual ? 1 : 0, fastHighHzOnly ? 1 : 0, sourceTag ? sourceTag : L"Auto");
     if (InterlockedCompareExchange(&g_asterWakeRunning, 1, 0) != 0) {
         if (!isManual) InterlockedExchange(&g_asterWakeRescan, 1);
         return;
     }
-    HANDLE hTh = CreateThread(NULL, 0, AsterWakeThreadProc, isManual ? (LPVOID)1 : NULL, 0, NULL);
+    ULONG_PTR wakeMode = isManual ? 1u : (fastHighHzOnly ? 2u : 0u);
+    HANDLE hTh = CreateThread(NULL, 0, AsterWakeThreadProc, (LPVOID)wakeMode, 0, NULL);
     if (hTh) CloseHandle(hTh);
     else InterlockedExchange(&g_asterWakeRunning, 0);
 }
@@ -2578,10 +2709,25 @@ static bool             g_hpdPollCsInited  = false;
 static void PollPhysicalMonitorTargets(bool allowTriggerOnReconnect, bool checkStartupInactiveHeal = false) {
     if (g_isAsterGuardMode || !g_hpdPollCsInited) return;
 
-    bool shouldTriggerReconnect = false;
-    bool shouldHealInactive     = false;
+    static int       s_prevActiveNonSurroundCount = -1;
+    static ULONGLONG s_hostStartTick64            = 0;
+    static ULONGLONG s_lastTransitionTick64       = 0;
+    static ULONGLONG s_lastFastHealTick64         = 0;
+    static ULONGLONG s_lastLockScreenCheckTick64  = 0;
+    static bool      s_cachedLockScreenActive     = false;
+    static int       s_fastHighHzHealAttempts     = 0;
+
+    bool shouldTriggerReconnect   = false;
+    bool shouldHealInactive       = false;
+    bool shouldFastUpgradeHighHz  = false;
 
     EnterCriticalSection(&g_hpdPollCs);
+    ULONGLONG now64 = GetTickCount64();
+    if (s_hostStartTick64 == 0) {
+        s_hostStartTick64      = now64;
+        s_lastTransitionTick64 = now64;
+    }
+
     WddmNonSurroundSnapshot snap;
     bool saveSnapshot = (g_asterWakeRunning == 0);
     if (InspectWddmNonSurroundState(g_stateIniPath, g_hcfg.minSurroundWidth, snap, saveSnapshot)) {
@@ -2598,6 +2744,8 @@ static void PollPhysicalMonitorTargets(bool allowTriggerOnReconnect, bool checkS
                 }
                 if (!stillHere) {
                     InterlockedExchange(&g_sawPhysicalUnplugSinceLastWake, 1);
+                    InterlockedExchange(&g_pendingAsterWorkplaceStartHz, 0);
+                    s_fastHighHzHealAttempts = 0;
                     AppendAsterWakeLog(L"[WDDM] Non-Surround target unplugged: targetId=0x%X (avail 1->0)",
                                        g_knownAvailNonSurround[p].targetId);
                 }
@@ -2614,15 +2762,70 @@ static void PollPhysicalMonitorTargets(bool allowTriggerOnReconnect, bool checkS
                 }
                 if (!existedBefore) {
                     InterlockedExchange(&g_sawPhysicalUnplugSinceLastWake, 1);
-                    shouldTriggerReconnect = true;
+                    s_lastTransitionTick64   = now64;
+                    s_fastHighHzHealAttempts = 0;
+                    shouldTriggerReconnect   = true;
                     AppendAsterWakeLog(L"[WDDM] Non-Surround target plugged in: targetId=0x%X (avail 0->1)",
                                        snap.availTargetIds[c]);
                 }
             }
         } else if (checkStartupInactiveHeal && snap.availNonSurroundCount > 0 && snap.activeNonSurroundCount == 0) {
+            InterlockedExchange(&g_pendingAsterWorkplaceStartHz, 1);
             shouldHealInactive = true;
-            AppendAsterWakeLog(L"[WDDM] Startup detected physically connected but inactive targetId=0x%X; scheduling auto-heal",
+            AppendAsterWakeLog(L"[WDDM] Startup detected physically connected but inactive targetId=0x%X; arming Workplace 2 watch",
                                snap.availTargetIds[0]);
+        }
+
+        if (snap.availNonSurroundCount == 0) {
+            s_prevActiveNonSurroundCount = 0;
+            s_fastHighHzHealAttempts     = 0;
+        } else {
+            if (s_prevActiveNonSurroundCount == 0 && snap.activeNonSurroundCount > 0) {
+                s_lastTransitionTick64   = now64;
+                s_fastHighHzHealAttempts = 0;
+                AppendAsterWakeLog(L"[WDDM] Workplace 2 display path activated: targetId=0x%X (%lux%lu @ %luHz)",
+                                   snap.activeTargetId, (unsigned long)snap.activeWidth,
+                                   (unsigned long)snap.activeHeight, (unsigned long)snap.activeHz);
+            }
+            if (snap.activeNonSurroundCount > 0 && snap.activeHz > 62) {
+                InterlockedExchange(&g_pendingAsterWorkplaceStartHz, 0);
+                s_fastHighHzHealAttempts = 0;
+            }
+
+            // Catch cold boot / restart / ASTER Workplace 2 Windows Lock Screen initializing the 3rd monitor at 60 Hz
+            if (!shouldTriggerReconnect && !shouldHealInactive && g_asterWakeRunning == 0 &&
+                snap.activeNonSurroundCount > 0 && snap.activeTargetAvailable &&
+                snap.activeHz > 0 && snap.activeHz <= 62) {
+                DWORD savedRestoreHz = LookupBestRestoreHzForWddmTarget(
+                    g_stateIniPath, snap.activeTargetId, snap.activeWidth, snap.activeHeight, 0, g_hcfg.asterWakeTargetHz);
+                if (savedRestoreHz > 62) {
+                    bool inBootOrTransitionWin =
+                        (now64 < 180000ULL) ||
+                        ((now64 - s_hostStartTick64) < 90000ULL) ||
+                        ((now64 - s_lastTransitionTick64) < 60000ULL) ||
+                        (InterlockedCompareExchange(&g_pendingAsterWorkplaceStartHz, 1, 1) != 0);
+                    bool atLockScreen = false;
+                    if (!inBootOrTransitionWin) {
+                        if (now64 - s_lastLockScreenCheckTick64 >= 2000ULL) {
+                            s_lastLockScreenCheckTick64 = now64;
+                            s_cachedLockScreenActive    = IsSecondarySessionAtLockScreen();
+                        }
+                        atLockScreen = s_cachedLockScreenActive;
+                    }
+                    if ((inBootOrTransitionWin || atLockScreen) &&
+                        s_fastHighHzHealAttempts < 3 &&
+                        (s_lastFastHealTick64 == 0 || (now64 - s_lastFastHealTick64) >= 4500ULL)) {
+                        ++s_fastHighHzHealAttempts;
+                        s_lastFastHealTick64    = now64;
+                        shouldFastUpgradeHighHz = true;
+                        AppendAsterWakeLog(
+                            L"[WDDM] Workplace 2 target 0x%X came up at %luHz (saved=%luHz, bootWin=%d, lockScreen=%d, attempt=%d); upgrading",
+                            snap.activeTargetId, (unsigned long)snap.activeHz, (unsigned long)savedRestoreHz,
+                            inBootOrTransitionWin ? 1 : 0, atLockScreen ? 1 : 0, s_fastHighHzHealAttempts);
+                    }
+                }
+            }
+            s_prevActiveNonSurroundCount = snap.activeNonSurroundCount;
         }
 
         for (int c = 0; c < snap.availNonSurroundCount; ++c) {
@@ -2634,10 +2837,12 @@ static void PollPhysicalMonitorTargets(bool allowTriggerOnReconnect, bool checkS
     }
     LeaveCriticalSection(&g_hpdPollCs);
 
-    if (shouldHealInactive && g_hcfg.enabled && g_hcfg.asterMonitorWake) {
-        TriggerAsterMonitorWake(false, L"StartupHealInactive");
+    if (shouldFastUpgradeHighHz && g_hcfg.enabled && g_hcfg.asterMonitorWake) {
+        TriggerAsterMonitorWake(false, L"AsterWorkplace2BootOrLockScreen60Hz", true);
+    } else if (shouldHealInactive && g_hcfg.enabled && g_hcfg.asterMonitorWake) {
+        TriggerAsterMonitorWake(false, L"StartupHealInactive", false);
     } else if (shouldTriggerReconnect && allowTriggerOnReconnect && g_hcfg.enabled && g_hcfg.asterMonitorWake) {
-        TriggerAsterMonitorWake(false, L"WDDM-Avail0to1");
+        TriggerAsterMonitorWake(false, L"WDDM-Avail0to1", false);
     }
 }
 
@@ -2872,7 +3077,7 @@ static void DrawMonitorMapBanner(HDC hdc, const RECT& box, UINT dpi) {
     HGDIOBJ oldFont = SelectObject(hdc, g_hFontBold);
     SetTextColor(hdc, RGB(240, 246, 255));
     RECT titleRc = { box.left + ScalePx(22, dpi), box.top + ScalePx(12, dpi), box.right - ScalePx(290, dpi), box.top + ScalePx(36, dpi) };
-    DrawTextW(hdc, L"SurroundSplit v2.5.6 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTextW(hdc, L"SurroundSplit v2.5.8 \u2014 Live Display Topology", -1, &titleRc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     bool nvBugActive = g_nvBugActive;
     RECT pillRc = { box.right - ScalePx(276, dpi), box.top + ScalePx(11, dpi), box.right - ScalePx(22, dpi), box.top + ScalePx(35, dpi) };
@@ -3278,7 +3483,7 @@ static void OpenSettingsWindow() {
 
         g_hSettingsWnd = CreateWindowExW(
             0, L"SurroundSplitSettingsWnd",
-            L"SurroundSplit v2.5.6 \u2014 Settings & Multi-Monitor Dashboard",
+            L"SurroundSplit v2.5.8 \u2014 Settings & Multi-Monitor Dashboard",
             style, startX, startY, winW, winH,
             NULL, NULL, hInst, NULL);
     }
